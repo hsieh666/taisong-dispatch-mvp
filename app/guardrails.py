@@ -1,7 +1,7 @@
 """派車前檢核：同樣的資料永遠得到同樣的結果，不經過 AI。
 
 紅燈：必須修正，或由人工填寫覆核理由後才能派車。
-    overridable=False 的紅燈（缺客戶、起訖地、出車日、日期先後顛倒）只能修正。
+    overridable=False 的紅燈（缺客戶、起訖地、出車日、日期欄位無效、日期先後顛倒）只能修正。
 黃燈：提醒，不擋派車。
 """
 from __future__ import annotations
@@ -38,6 +38,8 @@ def run(order: dict[str, Any]) -> list[dict[str, Any]]:
         *_check_weight(order, items),
         *_check_pieces(order, items),
         *_check_quantity_text(order, items),
+        *_check_item_quantity_text(items),
+        *_check_date_fields(order, trips),
         *_check_dates(order, trips),
     ]
 
@@ -202,7 +204,12 @@ def _check_quantity_text(
 ) -> list[dict[str, Any]]:
     sources: list[tuple[str, list[dict[str, float]]]] = []
     declared = tu.pack_claims(order.get("pallet_text"))
-    if not declared and not str(order.get("pallet_text") or "").strip():
+    # Excel 的 source_text 是明細列的預覽，不是客戶另外宣稱的總數，不能拿單一列跟加總比。
+    if (
+        not declared
+        and order.get("source") != "excel"
+        and not str(order.get("pallet_text") or "").strip()
+    ):
         declared = _declared_in_source_text(order.get("source_text"))
     if declared:
         sources.append(("客戶訊息", declared))
@@ -232,6 +239,29 @@ def _check_quantity_text(
     )]
 
 
+def _check_item_quantity_text(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """同一筆明細的「數量＋單位」必須與自己的板箱文字一致（只比較相同單位）。"""
+    conflicts = []
+    for line_no, item in enumerate(items, 1):
+        quantity = tu.to_number(item.get("quantity"))
+        unit = tu.norm_unit(item.get("unit"))
+        pallet_text = str(item.get("pallet_text") or "").strip()
+        if quantity is None or not unit:
+            continue
+        values = [tu.quantities(expr) for expr in tu.cargo_quantity_expressions(pallet_text)]
+        claims = [{unit: value[unit]} for value in values if unit in value]
+        if claims and _claims_conflict([{unit: quantity}], claims):
+            conflicts.append(
+                f"第 {line_no} 筆數量為 {tu.fmt_number(quantity)}{unit}，板箱欄寫「{pallet_text}」"
+            )
+    if not conflicts:
+        return []
+    return [_finding(
+        "QTY_TEXT_CONTRADICTION", "red", "明細數量與板箱文字不一致",
+        f"{'；'.join(conflicts)}，請向客戶確認實際數量。", "items",
+    )]
+
+
 def _declared_in_source_text(text: Any) -> list[dict[str, float]]:
     from .parsers import is_item_line  # parsers 也會用到檢核，避免循環匯入
 
@@ -250,6 +280,28 @@ def _reference_date(order: dict[str, Any]) -> date:
         except ValueError:
             continue
     return clock.today()
+
+
+def _check_date_fields(
+    order: dict[str, Any], trips: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """系統日期欄位必須是真實存在的 YYYY-MM-DD；無效時只能修正，不能用覆核說明放行。"""
+    fields = [
+        ("出車日", order.get("ship_date"), "ship_date"),
+        ("回程日", order.get("return_date"), "return_date"),
+        *(
+            (f"車次 #{trip.get('seq') or n} 日期", trip.get("trip_date"), "trips")
+            for n, trip in enumerate(trips, 1)
+        ),
+    ]
+    return [
+        _finding(
+            "INVALID_DATE", "red", "日期欄位無效",
+            f"{label}「{value}」不是有效的 YYYY-MM-DD 日期，請修正。", field, overridable=False,
+        )
+        for label, value, field in fields
+        if str(value or "").strip() and tu.parse_iso_date(value) is None
+    ]
 
 
 def _check_dates(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -289,17 +341,11 @@ def _check_dates(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[dic
             f"客戶原文寫「{date_text}」，目前出車日是 {tu.fmt_date(ship_date)}。", "ship_date",
         ))
 
-    outbound = [
-        str(t["trip_date"]) for t in trips if t.get("leg_type") != "return" and t.get("trip_date")
-    ]
-    returns = [
-        str(t["trip_date"]) for t in trips if t.get("leg_type") == "return" and t.get("trip_date")
-    ]
-    if ship_date:
-        outbound.append(ship_date)
-    if return_date:
-        returns.append(return_date)
-    # ISO 日期字串的排序等同日期先後。
+    # 無效日期已由 _check_date_fields 擋下，這裡只比較有效日期的先後。
+    outbound_values = [ship_date, *(t.get("trip_date") for t in trips if t.get("leg_type") != "return")]
+    return_values = [return_date, *(t.get("trip_date") for t in trips if t.get("leg_type") == "return")]
+    outbound = [day for value in outbound_values if (day := tu.parse_iso_date(value))]
+    returns = [day for value in return_values if (day := tu.parse_iso_date(value))]
     if outbound and returns and min(returns) < min(outbound):
         found.append(_finding(
             "RETURN_BEFORE_OUTBOUND", "red", "回程早於去程",

@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from . import clock, guardrails, parsers
+from . import guardrails, parsers
 
 DEFAULT_BONSAI_URL = "http://127.0.0.1:8088"
 BONSAI_MODEL_LABEL = "1-bit Bonsai 27B (本機)"
@@ -85,7 +85,7 @@ def _normalize_ai_draft(data: dict[str, Any], source_text: str, source_tag: str)
         "customer": str(data.get("customer") or "").strip(),
         "origin": str(data.get("origin") or "").strip(),
         "destination": str(data.get("destination") or "").strip(),
-        "ship_date": data.get("ship_date") or clock.today().isoformat(),
+        "ship_date": data.get("ship_date") or None,
         "return_date": data.get("return_date") or None,
         "date_text": str(data.get("date_text") or "").strip(),
         "fleet_type": str(data.get("fleet_type") or "未指定").strip() or "未指定",
@@ -197,7 +197,7 @@ def _offline_image_draft(filename: str, note: str) -> dict[str, Any]:
         "customer": "",
         "origin": "",
         "destination": "",
-        "ship_date": clock.today().isoformat(),
+        "ship_date": None,
         "return_date": None,
         "date_text": "",
         "fleet_type": "未指定",

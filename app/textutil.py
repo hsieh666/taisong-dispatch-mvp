@@ -190,6 +190,20 @@ def to_date(value: Any, reference: date) -> date | None:
     return next((m.value for m in find_dates(value, reference) if m.value), None)
 
 
+_ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def parse_iso_date(value: Any) -> date | None:
+    """只接受 YYYY-MM-DD 且日曆上真的存在的日期（新版 Python 的 fromisoformat 較寬鬆，故先比對格式）。"""
+    text = str(value or "")
+    if not _ISO_DATE_RE.fullmatch(text):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def fmt_date(value: Any) -> str:
     """2026-12-04 → 12/04（週五）"""
     if not value:

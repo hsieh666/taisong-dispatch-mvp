@@ -22,6 +22,12 @@ class VersionConflictError(db.ConflictError):
         self.latest = latest
 
 
+CLOSED_STATUSES = ("completed", "archived")
+TRIP_STATUS_ORDER = ("pending", "dispatched", "acked", "in_transit", "completed")
+# 司機手上已有派車指示、但尚未跑完的車次：內容一改就必須重新通知。
+LIVE_TRIP_STATUSES = ("dispatched", "acked", "in_transit")
+
+
 # ---------------------------------------------------------------- 讀取與組裝
 def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit: bool = False) -> dict[str, Any]:
     order = dict(row)
@@ -41,6 +47,7 @@ def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit:
     order["guardrails"] = findings
     order["post_1630"] = bool(order.get("post_1630"))
     order["verified"] = bool(order.get("verified"))
+    order["notify_pending"] = bool(order.get("notify_pending"))
     order["computed_weight"] = guardrails.computed_weight(items)
     order["unresolved_red_count"] = len(guardrails.unresolved_reds(findings))
     order["yellow_count"] = sum(1 for f in findings if f.get("level") == "yellow")
@@ -115,9 +122,207 @@ def list_orders(
 
 
 # ---------------------------------------------------------------- 輔助函式
-def _has_snapshot_today(conn: sqlite3.Connection, business_date: str) -> bool:
-    row = db.one(conn, "SELECT id FROM snapshots WHERE business_date = ? LIMIT 1", (business_date,))
-    return row is not None
+def _clean_date(value: Any) -> str | None:
+    """空白視為未填；有填但格式錯誤的值照實保留，交給護欄亮紅燈。"""
+    return str(value or "").strip() or None
+
+
+def _driver_key(name: Any) -> str:
+    """比對司機姓名用：忽略全形半形、空白與大小寫，避免多打一個空格就繞過換車鎖定。"""
+    return "".join(tu.norm(name).split()).casefold()
+
+
+def _post_1630_fields(conn: sqlite3.Connection, now_str: str) -> dict[str, Any]:
+    """「今天」已拍過收單快照時，回傳 16:30 後異動標記（與訂單是哪天建立的無關）。"""
+    today = clock.today().isoformat()
+    if db.one(conn, "SELECT id FROM snapshots WHERE business_date = ? LIMIT 1", (today,)):
+        return {"post_1630": 1, "post_1630_at": now_str}
+    return {}
+
+
+def _check_version(
+    conn: sqlite3.Connection,
+    order: dict[str, Any],
+    expected_version: Any,
+    actor: str,
+    trip_id: int | None = None,
+) -> None:
+    """樂觀鎖一律比對母單版本：任何改單或車次操作都會讓它加一。"""
+    if expected_version is None or int(expected_version) == int(order["version"]):
+        return
+    raise VersionConflictError(
+        f"版本衝突：其他人已先更新為 v{order['version']}（您操作的是 v{expected_version}）。"
+        "系統已保留您的輸入，請先檢視最新版再決定。",
+        latest=_hydrate_order(conn, order, include_audit=True),
+        order_id=order["id"],
+        trip_id=trip_id,
+        actor=actor,
+        action="optimistic_lock_conflict",
+        audit_detail=f"嘗試以舊版 v{expected_version} 操作新版 v{order['version']}，已遭系統攔截",
+    )
+
+
+def _assert_open(order: dict[str, Any], actor: str, trip_id: int | None = None) -> None:
+    if order["status"] in CLOSED_STATUSES:
+        raise db.ConflictError(
+            f"母單 {order['order_no']} 已結案或封存，不可再新增或變更內容與車次。",
+            code="ORDER_CLOSED",
+            order_id=order["id"],
+            trip_id=trip_id,
+            actor=actor,
+            action="closed_order_blocked",
+        )
+
+
+def _load_trip_for_change(
+    conn: sqlite3.Connection, trip_id: int, expected_version: Any, actor: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """所有車次異動的共同入口：讀取車次與母單，並檢查版本與是否已結案。"""
+    trip = db.one(conn, "SELECT * FROM trips WHERE id = ?", (trip_id,))
+    if not trip:
+        raise db.NotFoundError(f"找不到車次 #{trip_id}")
+    order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (trip["order_id"],))
+    assert order is not None
+    _check_version(conn, order, expected_version, actor, trip_id)
+    _assert_open(order, actor, trip_id)
+    return trip, order
+
+
+def _validate_trip_transition(
+    old_status: str, new_status: str, driver: str, order_id: int, trip_id: int | None = None
+) -> None:
+    """車次狀態只能往前推進，而且離開「待派車」前一定要有司機。"""
+    if new_status not in TRIP_STATUS_ORDER:
+        raise db.AppError(f"不合法的車次狀態：{new_status}")
+    if new_status != "pending" and not driver:
+        raise db.ConflictError(
+            "請先指派司機才能變更出車狀態。",
+            code="DRIVER_REQUIRED", order_id=order_id, trip_id=trip_id,
+        )
+    if TRIP_STATUS_ORDER.index(new_status) < TRIP_STATUS_ORDER.index(old_status):
+        raise db.ConflictError(
+            f"車次狀態不可由「{line_format.TRIP_STATUS_LABELS[old_status]}」"
+            f"退回「{line_format.TRIP_STATUS_LABELS[new_status]}」。",
+            code="INVALID_TRANSITION", order_id=order_id, trip_id=trip_id,
+        )
+
+
+def _assert_order_verified(
+    order: dict[str, Any],
+    findings: list[dict[str, Any]],
+    actor: str,
+    trip_id: int | None = None,
+) -> None:
+    reds = guardrails.unresolved_reds(findings)
+    if not reds and order["verified"]:
+        return
+    reason = (
+        f"母單仍有未解除紅燈（{'、'.join(f['title'] for f in reds)}）" if reds else "母單尚未人工核對"
+    )
+    raise db.ConflictError(
+        f"{reason}，請先修正並完成人工核對。",
+        code="ORDER_NOT_VERIFIED",
+        order_id=order["id"],
+        trip_id=trip_id,
+        actor=actor,
+        action="dispatch_blocked",
+    )
+
+
+def _assert_dispatch_ready(
+    conn: sqlite3.Connection, order_id: int, trip_id: int, actor: str
+) -> None:
+    """指派司機或推進車次前的唯一放行檢查。
+
+    在同一個交易內「寫入後」呼叫，檢查的是即將存檔的內容；不合格就整筆復原。
+    """
+    findings = _recompute_guardrails(conn, order_id, preserve_resolved=True)
+    order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+    trip = db.one(conn, "SELECT * FROM trips WHERE id = ?", (trip_id,))
+    assert order is not None and trip is not None
+    _assert_order_verified(order, findings, actor, trip_id)
+    if not trip["trip_date"]:
+        raise db.ConflictError(
+            "此車次尚未填寫日期，不可派車。",
+            code="TRIP_DATE_REQUIRED",
+            order_id=order_id,
+            trip_id=trip_id,
+            actor=actor,
+            action="dispatch_blocked",
+        )
+
+
+def _assert_not_locked_standby(
+    conn: sqlite3.Connection,
+    order_id: int,
+    driver: str,
+    actor: str,
+    trip_id: int | None = None,
+) -> None:
+    """司機若是同一母單其他車次的待命接手者，原司機確認取消前不可派到任何車次。"""
+    if not driver:
+        return
+    pending = db.rows(
+        conn,
+        "SELECT * FROM trips WHERE order_id = ? AND handoff_status = 'handoff_pending_cancel_ack'",
+        (order_id,),
+    )
+    for other in pending:
+        if other["id"] != trip_id and _driver_key(other["standby_driver"]) == _driver_key(driver):
+            raise db.ConflictError(
+                f"禁止放行！「{driver}」是車次 #{other['seq']} 的待命司機，"
+                f"原司機「{other['driver']}」尚未確認取消前，不可派到同一母單的其他車次。",
+                code="CANCEL_ACK_REQUIRED",
+                order_id=order_id,
+                trip_id=trip_id,
+                actor=actor,
+                action="handoff_release_blocked",
+            )
+
+
+def _reack_fields(trip: dict[str, Any]) -> dict[str, Any]:
+    """派車內容變更後，司機先前的「收到」不再算數；運送中的車維持原狀態。"""
+    if trip["status"] not in LIVE_TRIP_STATUSES:
+        return {}
+    fields: dict[str, Any] = {"acked_at": None}
+    if trip["status"] == "acked":
+        fields["status"] = "dispatched"
+    return fields
+
+
+def _reconcile_trips(
+    conn: sqlite3.Connection,
+    old_order: dict[str, Any],
+    changes: dict[str, Any],
+    now_str: str,
+) -> list[int]:
+    """母單改期或改路線時，同步仍沿用舊值（或空白）的未完成車次；個別指定的值不動。"""
+    field_maps = {
+        "outbound": {"trip_date": "ship_date", "origin": "origin", "destination": "destination"},
+        "return": {"trip_date": "return_date", "origin": "destination", "destination": "origin"},
+    }
+    changed_seqs = []
+    trips = db.rows(
+        conn,
+        "SELECT * FROM trips WHERE order_id = ? AND status != 'completed' ORDER BY seq",
+        (old_order["id"],),
+    )
+    for trip in trips:
+        updates = {
+            trip_field: changes[order_field]
+            for trip_field, order_field in field_maps[trip["leg_type"]].items()
+            if order_field in changes
+            and (not trip[trip_field] or trip[trip_field] == old_order[order_field])
+        }
+        if updates:
+            db.update(conn, "trips", trip["id"], {
+                **updates,
+                **_reack_fields(trip),
+                "version": int(trip["version"]) + 1,
+                "updated_at": now_str,
+            })
+            changed_seqs.append(trip["seq"])
+    return changed_seqs
 
 
 def _next_order_seq(conn: sqlite3.Connection, business_date: str) -> tuple[int, str]:
@@ -153,18 +358,20 @@ def _recompute_guardrails(
     assert row is not None
     items = db.rows(conn, "SELECT * FROM order_items WHERE order_id = ? ORDER BY line_no, id", (order_id,))
     trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ? ORDER BY seq, id", (order_id,))
-    prior_resolved: dict[str, str] = {}
+    # 覆核只對「當時看到的那一則」有效；同代碼但內容不同的新紅燈必須重新核對。
+    prior_resolved: dict[tuple[str, str], str] = {}
     if preserve_resolved:
         for f in json.loads(row.get("guardrails_json") or "[]"):
             if f.get("resolved"):
-                prior_resolved[f["code"]] = f.get("resolution_note", "")
+                prior_resolved[(f["code"], f["message"])] = f.get("resolution_note", "")
 
     payload = {**row, "items": items, "trips": trips}
     findings = guardrails.run(payload)
     for f in findings:
-        if f["code"] in prior_resolved and f.get("overridable", True):
+        key = (f["code"], f["message"])
+        if key in prior_resolved and f.get("overridable", True):
             f["resolved"] = True
-            f["resolution_note"] = prior_resolved[f["code"]]
+            f["resolution_note"] = prior_resolved[key]
 
     db.update(conn, "orders", order_id, {"guardrails_json": json.dumps(findings, ensure_ascii=False)})
     return findings
@@ -172,38 +379,28 @@ def _recompute_guardrails(
 
 def _sync_order_status_from_trips(conn: sqlite3.Connection, order_id: int) -> None:
     row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-    if not row or row["status"] in ("completed", "archived"):
+    if not row or row["status"] in CLOSED_STATUSES:
         return
     findings = json.loads(row.get("guardrails_json") or "[]")
-    if guardrails.unresolved_reds(findings):
+    if guardrails.unresolved_reds(findings) or not row["verified"]:
         db.update(conn, "orders", order_id, {"status": "pending_verify", "verified": 0})
         return
 
     trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ? ORDER BY seq, id", (order_id,))
-    if any(t["handoff_status"] == "handoff_pending_cancel_ack" for t in trips):
-        db.update(conn, "orders", order_id, {"status": "changed_notify"})
-        return
-
-    # 若原為異動待通知且仍在等通知，不主動覆蓋掉，除非全部車次重新確認
-    if not trips:
-        if row["verified"] and row["status"] == "pending_verify":
-            db.update(conn, "orders", order_id, {"status": "ready_dispatch"})
-        return
-
     statuses = [t["status"] for t in trips]
-    if any(s == "dispatched" for s in statuses):
+    pending_handoff = any(t["handoff_status"] == "handoff_pending_cancel_ack" for t in trips)
+    if pending_handoff or row["notify_pending"]:
+        # notify_pending 只有「標記已通知」能清除，車次狀態再怎麼變都不會蓋掉。
+        new_status = "changed_notify"
+    elif "dispatched" in statuses:
         new_status = "dispatched_unacked"
-    elif any(s == "pending" for s in statuses):
+    elif not statuses or "pending" in statuses:
         # 尚有車次未派車（例如 26T 已出車但 17T 待派車）→ 母單維持待派車，絕不提前結案！
         new_status = "ready_dispatch"
-    elif any(s in ("acked", "in_transit") for s in statuses):
-        new_status = "in_progress"
     else:
         # 全部車次已完成仍保持 in_progress，待內勤點擊結案（或依需求顯式完成）
         new_status = "in_progress"
-
-    if row["status"] != "changed_notify" or new_status == "dispatched_unacked":
-        db.update(conn, "orders", order_id, {"status": new_status})
+    db.update(conn, "orders", order_id, {"status": new_status})
 
 
 # ---------------------------------------------------------------- 訂單 CRUD
@@ -212,7 +409,7 @@ def create_order(data: dict[str, Any], actor: str = "內勤調度員") -> dict[s
     bdate = str(data.get("business_date") or clock.today().isoformat())
     with db.transaction() as conn:
         seq, order_no = _next_order_seq(conn, bdate)
-        after_snap = _has_snapshot_today(conn, bdate)
+        post_1630 = _post_1630_fields(conn, now_str)
         order_id = db.insert(conn, "orders", {
             "order_no": order_no,
             "business_date": bdate,
@@ -222,8 +419,8 @@ def create_order(data: dict[str, Any], actor: str = "內勤調度員") -> dict[s
             "customer": str(data.get("customer") or "").strip(),
             "origin": str(data.get("origin") or "").strip(),
             "destination": str(data.get("destination") or "").strip(),
-            "ship_date": data.get("ship_date") or bdate,
-            "return_date": data.get("return_date") or None,
+            "ship_date": _clean_date(data.get("ship_date")),
+            "return_date": _clean_date(data.get("return_date")),
             "date_text": str(data.get("date_text") or "").strip(),
             "fleet_type": str(data.get("fleet_type") or "未指定").strip() or "未指定",
             "stated_weight": tu.to_number(data.get("stated_weight")),
@@ -238,8 +435,7 @@ def create_order(data: dict[str, Any], actor: str = "內勤調度員") -> dict[s
             "verified": 0,
             "verified_by": "",
             "verified_at": None,
-            "post_1630": 1 if after_snap else 0,
-            "post_1630_at": now_str if after_snap else None,
+            **post_1630,
             "created_at": now_str,
             "updated_at": now_str,
         })
@@ -256,7 +452,7 @@ def create_order(data: dict[str, Any], actor: str = "內勤調度員") -> dict[s
             })
 
         detail = f"建立訂單 {order_no} v1（來源：{data.get('source') or 'manual'}）"
-        if after_snap:
+        if post_1630:
             detail += "［16:30 快照後新增］"
         db.audit(conn, "order_created", actor, detail, order_id=order_id)
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
@@ -275,21 +471,8 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
         if not row:
             raise db.NotFoundError(f"找不到訂單 #{order_id}")
 
-        if int(expected_version) != int(row["version"]):
-            latest = _hydrate_order(conn, row, include_audit=True)
-            db.audit(
-                conn,
-                "optimistic_lock_conflict",
-                actor,
-                f"嘗試以舊版 v{expected_version} 覆寫新版 v{row['version']}，已遭系統攔截",
-                order_id=order_id,
-            )
-            raise VersionConflictError(
-                f"版本衝突：其他人已先更新為 v{row['version']}（您編輯的是 v{expected_version}）。系統已保留您的輸入，請先檢視最新版再決定合併。",
-                latest=latest,
-                order_id=order_id,
-                actor=actor,
-            )
+        _check_version(conn, row, expected_version, actor)
+        _assert_open(row, actor)
 
         editable = (
             "customer", "origin", "destination", "ship_date", "return_date",
@@ -304,7 +487,7 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
                 if field in ("stated_weight", "stated_pieces"):
                     val = tu.to_number(val)
                 elif field in ("ship_date", "return_date"):
-                    val = str(val).strip() or None if val is not None else None
+                    val = _clean_date(val)
                 else:
                     val = str(val or "").strip()
                 if val != row.get(field):
@@ -316,25 +499,31 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
             _replace_items(conn, order_id, data["items"])
             material_changed = True
 
-        after_snap = _has_snapshot_today(conn, row["business_date"])
         new_version = int(row["version"]) + 1
+        note_parts = [f"更新為 v{new_version}"]
+        if material_changed:
+            # 以車次實際狀態判斷要不要通知，不看母單狀態：
+            # 拆車時只要還有一台待派，母單就會停在「待派車」，但另一台司機可能早已出車。
+            live_trip = db.one(
+                conn,
+                "SELECT id FROM trips WHERE order_id = ? "
+                "AND status IN ('dispatched', 'acked', 'in_transit') LIMIT 1",
+                (order_id,),
+            )
+            if reconciled := _reconcile_trips(conn, row, updates, now_str):
+                note_parts.append(f"（同步車次 {'、'.join(f'#{seq}' for seq in reconciled)}）")
+            if live_trip:
+                updates["notify_pending"] = 1
+            if post_1630 := _post_1630_fields(conn, now_str):
+                updates.update(post_1630)
+                note_parts.append("［16:30 後異動］")
         updates["version"] = new_version
         updates["updated_at"] = now_str
-        if after_snap and material_changed:
-            updates["post_1630"] = 1
-            updates["post_1630_at"] = now_str
 
         db.update(conn, "orders", order_id, updates)
-        findings = _recompute_guardrails(conn, order_id, preserve_resolved=False)
+        _recompute_guardrails(conn, order_id, preserve_resolved=False)
+        _sync_order_status_from_trips(conn, order_id)
 
-        if guardrails.unresolved_reds(findings):
-            db.update(conn, "orders", order_id, {"status": "pending_verify", "verified": 0})
-        elif material_changed and row["status"] in ("dispatched_unacked", "in_progress"):
-            db.update(conn, "orders", order_id, {"status": "changed_notify"})
-
-        note_parts = [f"更新為 v{new_version}"]
-        if after_snap and material_changed:
-            note_parts.append("［16:30 後異動］")
         db.audit(conn, "order_updated", actor, " ".join(note_parts), order_id=order_id)
         updated = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         assert updated is not None
@@ -352,13 +541,8 @@ def verify_order(
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         if not row:
             raise db.NotFoundError(f"找不到訂單 #{order_id}")
-        if int(expected_version) != int(row["version"]):
-            raise VersionConflictError(
-                f"核對衝突：訂單已被更新為 v{row['version']}，請先重新載入後再核對。",
-                latest=_hydrate_order(conn, row, include_audit=True),
-                order_id=order_id,
-                actor=actor,
-            )
+        _check_version(conn, row, expected_version, actor)
+        _assert_open(row, actor)
 
         findings = _recompute_guardrails(conn, order_id, preserve_resolved=False)
         reds = guardrails.unresolved_reds(findings)
@@ -402,13 +586,19 @@ def verify_order(
         return _hydrate_order(conn, updated, include_audit=True)
 
 
-def mark_change_notified(order_id: int, actor: str = "內勤調度員") -> dict[str, Any]:
+def mark_change_notified(
+    order_id: int, actor: str = "內勤調度員", version: int | None = None
+) -> dict[str, Any]:
     """內勤確認已將最新版 LINE 通知客戶／司機，將異動待通知回到對應派車狀態。"""
     now_str = clock.now_iso()
     with db.transaction() as conn:
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         if not row:
             raise db.NotFoundError(f"找不到訂單 #{order_id}")
+        _check_version(conn, row, version, actor)
+        _assert_open(row, actor)
+        findings = _recompute_guardrails(conn, order_id, preserve_resolved=True)
+        _assert_order_verified(row, findings, actor)
         trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ?", (order_id,))
         if any(t["handoff_status"] == "handoff_pending_cancel_ack" for t in trips):
             raise db.ConflictError(
@@ -417,9 +607,16 @@ def mark_change_notified(order_id: int, actor: str = "內勤調度員") -> dict[
                 order_id=order_id,
                 actor=actor,
             )
-        db.update(conn, "orders", order_id, {"status": "ready_dispatch", "updated_at": now_str})
+        db.update(conn, "orders", order_id, {
+            "version": int(row["version"]) + 1,
+            "notify_pending": 0,
+            "updated_at": now_str,
+        })
         _sync_order_status_from_trips(conn, order_id)
-        db.audit(conn, "change_notified", actor, "已確認通知最新版異動資訊", order_id=order_id)
+        db.audit(
+            conn, "change_notified", actor,
+            f"已確認通知 v{row['version']} 異動資訊", order_id=order_id,
+        )
         updated = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         assert updated is not None
         return _hydrate_order(conn, updated, include_audit=True)
@@ -432,16 +629,16 @@ def complete_order(order_id: int, expected_version: int, actor: str = "內勤調
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         if not row:
             raise db.NotFoundError(f"找不到訂單 #{order_id}")
-        if int(expected_version) != int(row["version"]):
-            raise VersionConflictError(
-                f"版本衝突：訂單已更新為 v{row['version']}。",
-                latest=_hydrate_order(conn, row, include_audit=True),
-                order_id=order_id,
-                actor=actor,
+        _check_version(conn, row, expected_version, actor)
+        _assert_open(row, actor)
+        # 不信任先前存下的檢核結果，結案前以目前資料重新檢核。
+        findings = _recompute_guardrails(conn, order_id, preserve_resolved=True)
+        if reds := guardrails.unresolved_reds(findings):
+            titles = "、".join(f["title"] for f in reds)
+            raise db.ConflictError(
+                f"仍有未解除的紅燈警示（{titles}），不可結案。", code="UNRESOLVED_RED", order_id=order_id
             )
-        findings = json.loads(row.get("guardrails_json") or "[]")
-        if guardrails.unresolved_reds(findings):
-            raise db.ConflictError("仍有未解除的紅燈警示，不可結案。", code="UNRESOLVED_RED", order_id=order_id)
+        _assert_order_verified(row, findings, actor)
         trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ?", (order_id,))
         if not trips:
             raise db.ConflictError("尚未安排任何車次，不可結案。", code="NO_TRIPS", order_id=order_id)
@@ -454,6 +651,12 @@ def complete_order(order_id: int, expected_version: int, actor: str = "內勤調
                 code="INCOMPLETE_TRIPS",
                 order_id=order_id,
                 actor=actor,
+            )
+        if any(not t["driver"] for t in trips):
+            raise db.ConflictError("有車次沒有司機紀錄，不可結案。", code="DRIVER_REQUIRED", order_id=order_id)
+        if row["notify_pending"]:
+            raise db.ConflictError(
+                "尚有異動未標記通知，請先完成通知再結案。", code="PENDING_NOTIFICATION", order_id=order_id
             )
         new_version = int(row["version"]) + 1
         db.update(conn, "orders", order_id, {
@@ -474,13 +677,18 @@ def add_trip(order_id: int, data: dict[str, Any], actor: str = "內勤調度員"
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         if not row:
             raise db.NotFoundError(f"找不到訂單 #{order_id}")
+        _check_version(conn, row, data.get("version"), actor)
+        _assert_open(row, actor)
         seq_row = db.one(conn, "SELECT COALESCE(MAX(seq), 0) AS m FROM trips WHERE order_id = ?", (order_id,))
         seq = int(seq_row["m"]) + 1 if seq_row else 1
 
         leg_type = "return" if data.get("leg_type") == "return" else "outbound"
         driver = str(data.get("driver") or "").strip()
         status = str(data.get("status") or ("dispatched" if driver else "pending")).strip()
-        trip_date = str(data.get("trip_date") or (row["return_date"] if leg_type == "return" else row["ship_date"]) or "").strip() or None
+        _validate_trip_transition("pending", status, driver, order_id)
+        _assert_not_locked_standby(conn, order_id, driver, actor)
+        default_date = row["return_date"] if leg_type == "return" else row["ship_date"]
+        trip_date = _clean_date(data.get("trip_date")) or default_date
 
         trip_id = db.insert(conn, "trips", {
             "order_id": order_id,
@@ -497,7 +705,7 @@ def add_trip(order_id: int, data: dict[str, Any], actor: str = "內勤調度員"
             "standby_driver": "",
             "previous_driver": "",
             "status": status,
-            "dispatched_at": now_str if driver else None,
+            "dispatched_at": now_str if status != "pending" else None,
             "acked_at": now_str if status in ("acked", "in_transit", "completed") else None,
             "handoff_status": "none",
             "handoff_reason": "",
@@ -508,19 +716,19 @@ def add_trip(order_id: int, data: dict[str, Any], actor: str = "內勤調度員"
             "updated_at": now_str,
         })
 
-        after_snap = _has_snapshot_today(conn, row["business_date"])
         order_updates: dict[str, Any] = {
             "version": int(row["version"]) + 1,
             "updated_at": now_str,
+            **_post_1630_fields(conn, now_str),
         }
         if leg_type == "return" and trip_date and not row.get("return_date"):
             order_updates["return_date"] = trip_date
-        if after_snap:
-            order_updates["post_1630"] = 1
-            order_updates["post_1630_at"] = now_str
         db.update(conn, "orders", order_id, order_updates)
 
-        _recompute_guardrails(conn, order_id, preserve_resolved=True)
+        if driver:
+            _assert_dispatch_ready(conn, order_id, trip_id, actor)
+        else:
+            _recompute_guardrails(conn, order_id, preserve_resolved=True)
         _sync_order_status_from_trips(conn, order_id)
         leg_label = "跨日回程" if leg_type == "return" else "去程拆分"
         db.audit(
@@ -539,60 +747,90 @@ def add_trip(order_id: int, data: dict[str, Any], actor: str = "內勤調度員"
 def update_trip(trip_id: int, data: dict[str, Any], actor: str = "內勤調度員") -> dict[str, Any]:
     now_str = clock.now_iso()
     with db.transaction() as conn:
-        trip = db.one(conn, "SELECT * FROM trips WHERE id = ?", (trip_id,))
-        if not trip:
-            raise db.NotFoundError(f"找不到車次 #{trip_id}")
+        trip, order = _load_trip_for_change(conn, trip_id, data.get("version"), actor)
         order_id = trip["order_id"]
-        order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-        assert order is not None
+        requested_driver = None if data.get("driver") is None else str(data["driver"]).strip()
+        requested_status = str(data.get("status") or "").strip()
 
-        if trip["handoff_status"] == "handoff_pending_cancel_ack":
-            if data.get("driver") or data.get("status") in ("dispatched", "acked", "in_transit", "completed"):
-                raise db.ConflictError(
-                    "此車次正處於「兩階段換車待確認」：原司機尚未確認取消前，禁止直接改派或放行出車！",
-                    code="CANCEL_ACK_REQUIRED",
-                    order_id=order_id,
-                    trip_id=trip_id,
-                    actor=actor,
-                )
+        # 連「清空司機」也要擋，否則清空後再指派就能繞過原司機的取消確認。
+        if trip["handoff_status"] == "handoff_pending_cancel_ack" and (
+            requested_driver is not None or requested_status
+        ):
+            raise db.ConflictError(
+                "此車次正處於「兩階段換車待確認」：原司機尚未確認取消前，禁止直接改派或放行出車！",
+                code="CANCEL_ACK_REQUIRED",
+                order_id=order_id,
+                trip_id=trip_id,
+                actor=actor,
+                action="handoff_release_blocked",
+            )
 
-        if data.get("driver") and order["status"] == "pending_verify":
-            findings = json.loads(order.get("guardrails_json") or "[]")
-            if guardrails.unresolved_reds(findings):
-                raise db.ConflictError(
-                    "母單仍有未解除紅燈警示，請先完成人工核對後再指派司機出車。",
-                    code="ORDER_NOT_VERIFIED",
-                    order_id=order_id,
-                    trip_id=trip_id,
-                )
-
-        updates: dict[str, Any] = {"version": int(trip["version"]) + 1, "updated_at": now_str}
+        updates: dict[str, Any] = {}
         for field in ("truck_type", "fleet_type", "trip_date", "origin", "destination", "load_note"):
-            if field in data and data[field] is not None:
-                updates[field] = str(data[field]).strip()
+            if data.get(field) is not None:
+                value = _clean_date(data[field]) if field == "trip_date" else str(data[field]).strip()
+                if value != trip[field]:
+                    updates[field] = value
+        details_changed = bool(updates)
 
-        if "driver" in data and data["driver"] is not None:
-            new_driver = str(data["driver"]).strip()
-            updates["driver"] = new_driver
-            if new_driver and trip["status"] == "pending":
-                updates["status"] = "dispatched"
-                updates["dispatched_at"] = now_str
-                updates["acked_at"] = None
+        old_status = trip["status"]
+        new_status = old_status
+        driver = trip["driver"]
+        driver_changed = False
+        if requested_driver is not None:
+            if _driver_key(requested_driver) != _driver_key(driver):
+                if driver:
+                    raise db.ConflictError(
+                        f"此車次已指派「{driver}」，更換或移除司機必須走兩階段換車，"
+                        "待原司機確認取消後才能改派。",
+                        code="HANDOFF_REQUIRED",
+                        order_id=order_id,
+                        trip_id=trip_id,
+                        actor=actor,
+                        action="driver_swap_blocked",
+                    )
+                driver = requested_driver
+                driver_changed = True
+                updates["driver"] = driver
+            if driver and old_status == "pending":
+                new_status = "dispatched"
+        if requested_status:
+            new_status = requested_status
 
-        if "status" in data and data["status"]:
-            new_status = str(data["status"]).strip()
-            if new_status not in ("pending", "dispatched", "acked", "in_transit", "completed"):
-                raise db.AppError(f"不合法的車次狀態：{new_status}")
-            if new_status != "pending" and not (updates.get("driver") or trip["driver"]):
-                raise db.ConflictError("請先指派司機才能變更出車狀態。", code="DRIVER_REQUIRED", order_id=order_id)
+        _validate_trip_transition(old_status, new_status, driver, order_id, trip_id)
+        status_changed = new_status != old_status
+        newly_dispatched = old_status == "pending" and status_changed
+        if driver_changed or newly_dispatched:
+            _assert_not_locked_standby(conn, order_id, driver, actor, trip_id)
+
+        if details_changed:
+            updates.update(_reack_fields(trip))
+        if status_changed:
             updates["status"] = new_status
-            if new_status == "dispatched" and not trip["dispatched_at"]:
+            if newly_dispatched:
                 updates["dispatched_at"] = now_str
-            if new_status in ("acked", "in_transit", "completed") and not trip["acked_at"]:
+            if new_status in ("acked", "in_transit", "completed") and (
+                details_changed or not trip["acked_at"]
+            ):
                 updates["acked_at"] = now_str
 
-        db.update(conn, "trips", trip_id, updates)
-        db.update(conn, "orders", order_id, {"version": int(order["version"]) + 1, "updated_at": now_str})
+        db.update(conn, "trips", trip_id, {
+            **updates,
+            "version": int(trip["version"]) + 1,
+            "updated_at": now_str,
+        })
+        order_updates: dict[str, Any] = {"version": int(order["version"]) + 1, "updated_at": now_str}
+        if details_changed and old_status in LIVE_TRIP_STATUSES:
+            order_updates["notify_pending"] = 1
+        # 司機回報收到／出車／完成是正常進度，不算 16:30 後異動。
+        if details_changed or driver_changed or newly_dispatched:
+            order_updates.update(_post_1630_fields(conn, now_str))
+        db.update(conn, "orders", order_id, order_updates)
+
+        if driver_changed or status_changed:
+            _assert_dispatch_ready(conn, order_id, trip_id, actor)
+        else:
+            _recompute_guardrails(conn, order_id, preserve_resolved=True)
         _sync_order_status_from_trips(conn, order_id)
         db.audit(
             conn,
@@ -612,6 +850,7 @@ def initiate_handoff(
     standby_driver: str,
     reason: str = "",
     actor: str = "內勤調度員",
+    version: int | None = None,
 ) -> dict[str, Any]:
     """兩階段換車階段一：標記原司機 A 待確認取消，鎖住待命新司機 B 禁止出車。"""
     standby = standby_driver.strip()
@@ -620,18 +859,17 @@ def initiate_handoff(
 
     now_str = clock.now_iso()
     with db.transaction() as conn:
-        trip = db.one(conn, "SELECT * FROM trips WHERE id = ?", (trip_id,))
-        if not trip:
-            raise db.NotFoundError(f"找不到車次 #{trip_id}")
+        trip, order = _load_trip_for_change(conn, trip_id, version, actor)
         order_id = trip["order_id"]
         if not trip["driver"]:
             raise db.ConflictError("此車次尚未指派原司機，直接派車即可，無需走兩階段換車。", code="NO_ORIGINAL_DRIVER", order_id=order_id)
-        if trip["driver"] == standby:
+        if _driver_key(trip["driver"]) == _driver_key(standby):
             raise db.ConflictError("待命新司機與原司機相同，請輸入不同司機。", code="SAME_DRIVER", order_id=order_id)
         if trip["handoff_status"] == "handoff_pending_cancel_ack":
             raise db.ConflictError("此車次已在等待原司機確認取消中。", code="HANDOFF_ALREADY_PENDING", order_id=order_id)
         if trip["status"] == "completed":
             raise db.ConflictError("已完成車次不可發起換車。", code="TRIP_COMPLETED", order_id=order_id)
+        _assert_not_locked_standby(conn, order_id, standby, actor, trip_id)
 
         db.update(conn, "trips", trip_id, {
             "standby_driver": standby,
@@ -641,13 +879,13 @@ def initiate_handoff(
             "version": int(trip["version"]) + 1,
             "updated_at": now_str,
         })
-        order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-        assert order is not None
         db.update(conn, "orders", order_id, {
             "version": int(order["version"]) + 1,
-            "status": "changed_notify",
             "updated_at": now_str,
+            **_post_1630_fields(conn, now_str),
         })
+        # 發起換車只會鎖住司機、不會放行，所以紅燈母單也可以做；母單仍留在待核對。
+        _sync_order_status_from_trips(conn, order_id)
         db.audit(
             conn,
             "handoff_initiated",
@@ -661,47 +899,62 @@ def initiate_handoff(
         return _hydrate_order(conn, updated, include_audit=True)
 
 
-def release_standby_driver(trip_id: int, actor: str = "內勤調度員") -> dict[str, Any]:
+def release_standby_driver(
+    trip_id: int, actor: str = "內勤調度員", version: int | None = None
+) -> dict[str, Any]:
     """嘗試放行待命新司機：若原司機尚未確認取消，後端強制回傳 HTTP 409 攔截！"""
     with db.transaction() as conn:
-        trip = db.one(conn, "SELECT * FROM trips WHERE id = ?", (trip_id,))
-        if not trip:
-            raise db.NotFoundError(f"找不到車次 #{trip_id}")
+        trip, order = _load_trip_for_change(conn, trip_id, version, actor)
         order_id = trip["order_id"]
         if trip["handoff_status"] == "handoff_pending_cancel_ack":
-            db.audit(
-                conn,
-                "handoff_release_blocked",
-                actor,
-                f"攔截非法放行：原司機「{trip['driver']}」尚未回報確認取消，禁止放行待命司機「{trip['standby_driver']}」出車（防雙車撞單）",
-                order_id=order_id,
-                trip_id=trip_id,
-            )
             raise db.ConflictError(
                 f"禁止放行！原司機「{trip['driver']}」尚未確認取消，系統鎖定新司機「{trip['standby_driver']}」待命以避免兩台車同時空跑撞單。請先登錄「原司機已確認取消」。",
                 code="CANCEL_ACK_REQUIRED",
                 order_id=order_id,
                 trip_id=trip_id,
                 actor=actor,
+                action="handoff_release_blocked",
+                audit_detail=(
+                    f"攔截非法放行：原司機「{trip['driver']}」尚未回報確認取消，"
+                    f"禁止放行待命司機「{trip['standby_driver']}」出車（防雙車撞單）"
+                ),
             )
-        order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-        assert order is not None
+        _assert_not_locked_standby(conn, order_id, trip["driver"], actor, trip_id)
         return _hydrate_order(conn, order, include_audit=True)
 
 
-def confirm_cancel_ack(trip_id: int, actor: str = "內勤調度員", note: str = "") -> dict[str, Any]:
+def confirm_cancel_ack(
+    trip_id: int,
+    actor: str = "內勤調度員",
+    note: str = "",
+    version: int | None = None,
+    expected_previous_driver: str | None = None,
+    expected_standby_driver: str | None = None,
+) -> dict[str, Any]:
     """兩階段換車階段二：登錄原司機 A 已確認取消，原子解鎖並正式派給新司機 B。"""
     now_str = clock.now_iso()
     with db.transaction() as conn:
-        trip = db.one(conn, "SELECT * FROM trips WHERE id = ?", (trip_id,))
-        if not trip:
-            raise db.NotFoundError(f"找不到車次 #{trip_id}")
+        trip, order = _load_trip_for_change(conn, trip_id, version, actor)
         order_id = trip["order_id"]
         if trip["handoff_status"] != "handoff_pending_cancel_ack":
             raise db.ConflictError("此車次目前沒有待確認取消的換車交接。", code="NO_PENDING_HANDOFF", order_id=order_id)
 
         old_driver = trip["driver"]
         new_driver = trip["standby_driver"]
+        # 確認的必須是畫面上看到的那一組交接，避免把 A 的取消確認套用到另一次換車。
+        for expected, actual in (
+            (expected_previous_driver, old_driver),
+            (expected_standby_driver, new_driver),
+        ):
+            if expected is not None and _driver_key(expected) != _driver_key(actual):
+                raise VersionConflictError(
+                    f"換車交接已變更：目前是「{old_driver}」→「{new_driver}」，請重新確認後再登錄。",
+                    latest=_hydrate_order(conn, order, include_audit=True),
+                    order_id=order_id,
+                    trip_id=trip_id,
+                    actor=actor,
+                    action="optimistic_lock_conflict",
+                )
         db.update(conn, "trips", trip_id, {
             "previous_driver": old_driver,
             "driver": new_driver,
@@ -715,12 +968,12 @@ def confirm_cancel_ack(trip_id: int, actor: str = "內勤調度員", note: str =
             "version": int(trip["version"]) + 1,
             "updated_at": now_str,
         })
-        order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-        assert order is not None
         db.update(conn, "orders", order_id, {
             "version": int(order["version"]) + 1,
             "updated_at": now_str,
+            **_post_1630_fields(conn, now_str),
         })
+        _assert_dispatch_ready(conn, order_id, trip_id, actor)
         _sync_order_status_from_trips(conn, order_id)
         db.audit(
             conn,
@@ -787,6 +1040,9 @@ def _format_snapshot(conn: sqlite3.Connection, snap: dict[str, Any] | None) -> d
     modified_after = []
     for r in current_rows:
         if r["id"] not in base_map:
+            # 隔天的新單不屬於這一天的收單異動。
+            if r["business_date"] != snap["business_date"]:
+                continue
             added_after.append({
                 "id": r["id"],
                 "order_no": r["order_no"],
@@ -871,6 +1127,29 @@ def list_push_logs(limit: int = 30) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------- 緊急備援匯出 (CSV / XLSX)
+def _looks_like_formula(value: Any) -> bool:
+    """試算表可能當成公式的文字；前導空白會先略過，全形符號在中文版 Excel 也可能生效。"""
+    return isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(tuple("=+-@＝＋－＠"))
+    )
+
+
+def _csv_row(values: list[Any]) -> list[Any]:
+    """CSV 沒有儲存格型別，只能在前面加單引號讓試算表當成文字；數字欄位不受影響。"""
+    return [f"'{v}" if _looks_like_formula(v) else v for v in values]
+
+
+def _write_xlsx_row(ws: Any, row_idx: int, values: list[Any]) -> None:
+    """文字一律存成字串型別：openpyxl 預設會把「=」開頭的文字存成公式。"""
+    for col_idx, value in enumerate(values, 1):
+        cell = ws.cell(row_idx, col_idx, value)
+        if isinstance(value, str):
+            cell.data_type = "s"
+            if _looks_like_formula(value):
+                # 等同 Excel 的文字前置單引號，日後在 Excel 內編輯也不會變回公式。
+                cell.quotePrefix = True
+
+
 def export_csv_bytes() -> bytes:
     orders = list_orders(include_archived=False)
     buf = io.StringIO()
@@ -885,7 +1164,7 @@ def export_csv_bytes() -> bytes:
             f"{'回程' if t['leg_type']=='return' else '去程'}:{t['truck_type']}:{t['driver'] or '待派'}({line_format.TRIP_STATUS_LABELS.get(t['status'], t['status'])})"
             for t in o["trips"]
         )
-        writer.writerow([
+        writer.writerow(_csv_row([
             o["order_no"],
             f"v{o['version']}",
             o["status_label"],
@@ -902,7 +1181,7 @@ def export_csv_bytes() -> bytes:
             o["unresolved_red_count"],
             trip_summary,
             o["note"],
-        ])
+        ]))
     return buf.getvalue().encode("utf-8-sig")
 
 
@@ -938,8 +1217,7 @@ def export_xlsx_bytes() -> bytes:
             o["stated_weight"], o["computed_weight"],
             o["pallet_text"], o["unresolved_red_count"], trip_summary, o["note"],
         ]
-        for c_idx, v in enumerate(vals, 1):
-            ws.cell(r_idx, c_idx, v)
+        _write_xlsx_row(ws, r_idx, vals)
 
     ws2 = wb.create_sheet("車次明細表")
     t_headers = ["單號", "車次序", "去/回程", "車型", "車隊別", "日期", "司機", "待命司機", "車次狀態", "換車交接狀態", "備註"]
@@ -957,8 +1235,7 @@ def export_xlsx_bytes() -> bytes:
                 line_format.TRIP_STATUS_LABELS.get(t["status"], t["status"]),
                 t["handoff_status"], t["load_note"],
             ]
-            for c_idx, v in enumerate(vals, 1):
-                ws2.cell(r_pos, c_idx, v)
+            _write_xlsx_row(ws2, r_pos, vals)
             r_pos += 1
 
     buf = io.BytesIO()

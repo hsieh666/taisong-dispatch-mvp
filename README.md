@@ -9,6 +9,8 @@ cd /home/hsieh666/.gemini/antigravity/scratch/taisong_dispatch_mvp
 ```
 打開瀏覽器前往 `http://127.0.0.1:8090`（若要讓同辦公室其他電腦或手機透過 Wi-Fi 連線，改執行 `HOST=0.0.0.0 ./start_mvp.sh`）。
 
+**正式使用請設定 `TAISONG_DEMO_MODE=0`**（例如 `TAISONG_DEMO_MODE=0 ./start_mvp.sh`）：會停用「重設示範」，避免誤刪真實訂單；預設 `1` 為示範模式。
+
 ## 核心功能與現場示範流程（內建 5 筆 100% 虛構範例）
 1. **先登錄取號、再貼回 LINE**：點「＋ 新增派單取號」，可貼上 LINE 文字、上傳客戶 `.xlsx`（支援直接下載內建範例檔測試）、或上傳貨單圖片；建單立刻產生 `#1201-006 v1` 與標準化 LINE 文字，一鍵複製貼回原群組。
 2. **決定性 Python 檢核護欄（永遠強制執行）**：

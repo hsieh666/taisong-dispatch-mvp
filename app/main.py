@@ -1,6 +1,7 @@
 """桃園台崧物流「先登錄取號、再發 LINE」內網派車看板 FastAPI 主程式。"""
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,12 @@ from pydantic import BaseModel, Field
 from . import ai_draft, clock, db, parsers, seed, service
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+def demo_mode_enabled() -> bool:
+    """示範模式預設開啟；正式使用請設 TAISONG_DEMO_MODE=0，避免誤按重設清空訂單。"""
+    value = os.environ.get("TAISONG_DEMO_MODE", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
 
 
 @asynccontextmanager
@@ -105,7 +112,9 @@ class CompletePayload(BaseModel):
     actor: str = "內勤調度員"
 
 
+# 車次操作的 version 一律是「母單版本」；看板每次都會帶上，其他呼叫端可省略。
 class TripCreatePayload(BaseModel):
+    version: int | None = None
     leg_type: str = "outbound"
     truck_type: str = "26T 大車"
     fleet_type: str = "大車"
@@ -119,6 +128,7 @@ class TripCreatePayload(BaseModel):
 
 
 class TripUpdatePayload(BaseModel):
+    version: int | None = None
     truck_type: str | None = None
     fleet_type: str | None = None
     trip_date: str | None = None
@@ -131,12 +141,16 @@ class TripUpdatePayload(BaseModel):
 
 
 class HandoffInitiatePayload(BaseModel):
+    version: int | None = None
     standby_driver: str
     reason: str = ""
     actor: str = "內勤調度員"
 
 
 class HandoffConfirmPayload(BaseModel):
+    version: int | None = None
+    expected_previous_driver: str | None = None
+    expected_standby_driver: str | None = None
     note: str = ""
     actor: str = "內勤調度員"
 
@@ -157,6 +171,10 @@ class ActorPayload(BaseModel):
     actor: str = "內勤調度員"
 
 
+class VersionedActorPayload(ActorPayload):
+    version: int | None = None
+
+
 # ---------------------------------------------------------------- Health & Board
 @app.get("/api/health")
 def health():
@@ -167,6 +185,7 @@ def health():
         "ok": True,
         "now": clock.now_iso(),
         "today": clock.today().isoformat(),
+        "demo_mode": demo_mode_enabled(),
         "bonsai": bonsai,
         "stats": {
             "total_active": len(orders),
@@ -234,8 +253,8 @@ def api_verify_order(order_id: int, payload: VerifyPayload):
 
 
 @app.post("/api/orders/{order_id}/notified")
-def api_mark_notified(order_id: int, payload: ActorPayload):
-    return service.mark_change_notified(order_id, actor=payload.actor)
+def api_mark_notified(order_id: int, payload: VersionedActorPayload):
+    return service.mark_change_notified(order_id, actor=payload.actor, version=payload.version)
 
 
 @app.post("/api/orders/{order_id}/complete")
@@ -265,17 +284,25 @@ def api_handoff_initiate(trip_id: int, payload: HandoffInitiatePayload):
         standby_driver=payload.standby_driver,
         reason=payload.reason,
         actor=payload.actor,
+        version=payload.version,
     )
 
 
 @app.post("/api/trips/{trip_id}/handoff/release")
-def api_handoff_release(trip_id: int, payload: ActorPayload):
-    return service.release_standby_driver(trip_id, actor=payload.actor)
+def api_handoff_release(trip_id: int, payload: VersionedActorPayload):
+    return service.release_standby_driver(trip_id, actor=payload.actor, version=payload.version)
 
 
 @app.post("/api/trips/{trip_id}/handoff/confirm-cancel-ack")
 def api_handoff_confirm(trip_id: int, payload: HandoffConfirmPayload):
-    return service.confirm_cancel_ack(trip_id, actor=payload.actor, note=payload.note)
+    return service.confirm_cancel_ack(
+        trip_id,
+        actor=payload.actor,
+        note=payload.note,
+        version=payload.version,
+        expected_previous_driver=payload.expected_previous_driver,
+        expected_standby_driver=payload.expected_standby_driver,
+    )
 
 
 # ---------------------------------------------------------------- Intake Parsers & Optional Bonsai AI
@@ -378,6 +405,8 @@ def api_demo_sample_xlsx():
 
 @app.post("/api/demo/reset")
 def api_demo_reset():
+    if not demo_mode_enabled():
+        raise db.ForbiddenError("正式模式已停用重設示範資料（TAISONG_DEMO_MODE=0）。", code="DEMO_MODE_DISABLED")
     return seed.seed_demo_data(backup_first=True)
 
 
@@ -386,6 +415,6 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def root_index():
     return FileResponse(STATIC_DIR / "index.html")

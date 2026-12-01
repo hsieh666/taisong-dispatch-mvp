@@ -27,6 +27,21 @@ TRIP_STATUS_LABELS = {
 }
 
 
+def _weight_text(order: dict[str, Any]) -> str:
+    """只有每筆明細都有重量時，明細加總才能當總重；否則用客戶總重，或標明是部分小計。"""
+    items = order.get("items") or []
+    complete = bool(items) and all(tu.to_number(i.get("weight_kg")) is not None for i in items)
+    computed = order.get("computed_weight")
+    stated = order.get("stated_weight")
+    if computed and complete:
+        return f"{tu.fmt_number(computed)} kg"
+    if stated is not None:
+        return f"{tu.fmt_number(stated)} kg"
+    if computed:
+        return f"明細部分小計 {tu.fmt_number(computed)} kg（尚有明細未填重量）"
+    return ""
+
+
 def format_line_message(order: dict[str, Any]) -> str:
     """產生一鍵複製回 LINE 群組的標準化派車訊息（含唯一單號與版本號）。"""
     tags = []
@@ -51,9 +66,8 @@ def format_line_message(order: dict[str, Any]) -> str:
         qty_parts.append(order["pallet_text"])
     if order.get("stated_pieces") is not None:
         qty_parts.append(f"{tu.fmt_number(order['stated_pieces'])}件")
-    weight_val = order.get("computed_weight") or order.get("stated_weight")
-    if weight_val is not None:
-        qty_parts.append(f"{tu.fmt_number(weight_val)} kg")
+    if weight_text := _weight_text(order):
+        qty_parts.append(weight_text)
     if qty_parts:
         lines.append(f"貨量：{' ／ '.join(qty_parts)}")
 

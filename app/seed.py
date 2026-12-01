@@ -19,8 +19,10 @@ def seed_demo_data(backup_first: bool = True) -> dict:
     if backup_first and db.db_path().exists():
         try:
             db.backup()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise db.BackupFailedError(
+                f"備份失敗，已中止重設，現有資料完全未變更：{exc}"
+            ) from exc
 
     with db.transaction() as conn:
         for tbl in ("push_logs", "audit_logs", "snapshots", "trips", "order_items", "orders", "attachments"):
@@ -187,6 +189,7 @@ def seed_demo_data(backup_first: bool = True) -> dict:
 
     # 情境四後段（17:24）：16:30 快照後客戶 @All 臨時改期＋新增 12/07 空板回收回程車次
     with clock.at("2026-12-01T17:24:00"):
+        # 去程車已派給司機，改期會同步車次日期，並自動停在「異動待通知」供老闆看一鍵推播。
         latest_o4 = service.get_order_by_id(o4["id"], include_audit=False)
         service.update_order(o4["id"], {
             "version": latest_o4["version"],
@@ -206,8 +209,5 @@ def seed_demo_data(backup_first: bool = True) -> dict:
             "driver": "",
             "status": "pending",
         }, actor="小美(內勤)")
-        # 保留於「異動待通知」供老闆看 16:30 後異動與一鍵推播
-        with db.transaction() as conn:
-            db.update(conn, "orders", o4["id"], {"status": "changed_notify"})
 
     return {"seeded": True, "order_count": 5}

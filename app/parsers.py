@@ -166,9 +166,7 @@ def parse_line_text(text: str, reference: date | None = None) -> dict[str, Any]:
         if m := tu.WEIGHT_RE.search(normalized):
             stated_weight = tu.weight_from_match(m)
 
-    if not ship_date:
-        ship_date = ref.isoformat()
-
+    # 找不到出車日就留空，由 MISSING_SHIP_DATE 紅燈要求人工補上，不猜今天。
     draft = {
         "customer": customer,
         "origin": origin,
@@ -323,13 +321,15 @@ def parse_excel_bytes(data: bytes, filename: str = "upload.xlsx") -> dict[str, A
                 elif field == "note":
                     item["note"] = tu.norm(val).strip()
 
-            if item["name"] or item["weight_kg"] is not None or item["quantity"] is not None:
+            if (
+                item["name"]
+                or item["pallet_text"]
+                or item["weight_kg"] is not None
+                or item["quantity"] is not None
+            ):
                 if not item["name"]:
                     item["name"] = f"明細 {len(items) + 1}"
                 items.append(item)
-
-    if not ship_date:
-        ship_date = ref.isoformat()
 
     raw_preview = "\n".join(" | ".join(tu.norm(c).strip() for c in r if c is not None) for r in rows_data[:25])
     draft = {

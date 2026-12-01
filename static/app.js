@@ -5,7 +5,13 @@
     currentOrder: null,
     pendingConflict: null,
     draftItems: [],
+    today: null, // 伺服器的台灣日期（/api/health）
+    todayFetchedOn: null, // 取得 today 時，瀏覽器換算的台灣日期
+    editBaseVersion: null, // 編輯表單內容是以哪一版為基準
   };
+
+  const EDIT_INPUTS = "#editOrderForm input";
+  const DRAWER_INPUTS = "#drawerContent input, #drawerContent select";
 
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
@@ -38,6 +44,23 @@
       throw err;
     }
     return data;
+  }
+
+  function sendJson(url, body, method = "POST") {
+    return api(url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, actor: actor() }),
+    });
+  }
+
+  const browserTaipeiDate = () =>
+    new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(new Date());
+
+  // 以伺服器日期為準；頁面開過夜、伺服器日期已過期時，改用瀏覽器換算的台灣日期。
+  function taipeiToday() {
+    const current = browserTaipeiDate();
+    return state.today && state.todayFetchedOn === current ? state.today : current;
   }
 
   async function copyText(text) {
@@ -76,6 +99,10 @@
   }
 
   function renderHealth(h) {
+    state.today = h.today || null;
+    state.todayFetchedOn = browserTaipeiDate();
+    $("btnResetDemo").classList.toggle("hidden", h.demo_mode === false);
+
     const s = h.stats || {};
     $("kpiTotal").textContent = s.total_active ?? 0;
     $("kpiRed").textContent = s.red_alert_orders ?? 0;
@@ -128,11 +155,15 @@
 
   function renderCard(o) {
     const redAlerts = (o.guardrails || []).filter((g) => g.level === "red" && !g.resolved);
-    const weightText = o.computed_weight
-      ? `明細 ${o.computed_weight.toLocaleString()} kg`
-      : o.stated_weight
-      ? `${o.stated_weight.toLocaleString()} kg`
-      : "未填重";
+    const allWeighed = (o.items || []).length > 0 && o.items.every((i) => i.weight_kg !== null);
+    const weightText =
+      o.computed_weight && allWeighed
+        ? `明細 ${o.computed_weight.toLocaleString()} kg`
+        : o.stated_weight
+        ? `${o.stated_weight.toLocaleString()} kg`
+        : o.computed_weight
+        ? `明細部分小計 ${o.computed_weight.toLocaleString()} kg`
+        : "未填重";
 
     const badges = [
       `<span class="badge badge-blue">v${esc(o.version)}</span>`,
@@ -190,14 +221,58 @@
   }
 
   // ---------------------------------------------------------------- Order Detail Drawer
-  async function openOrder(orderId) {
+  // 收集使用者改過、尚未送出的欄位（defaultValue 是伺服器給的原值）。
+  function captureInputs(selector) {
+    const values = {};
+    document.querySelectorAll(selector).forEach((el) => {
+      if (el.id && (el.tagName === "SELECT" || el.value !== el.defaultValue)) values[el.id] = el.value;
+    });
+    return values;
+  }
+
+  // keep：重繪後要還原哪些未送出的輸入（CSS selector）；不給就全部採用最新版。
+  // baseVersion：只有確定版本是「自己剛才那一步」推進的，才可更新編輯草稿的基準版本。
+  // 否則草稿沿用舊基準，儲存時會跳出衝突比對，不會默默蓋掉同事的修改。
+  async function openOrder(orderId, { keep = "", baseVersion = null } = {}) {
     const order = await api(`/api/orders/${orderId}`);
+    const sameOrder = state.currentOrder?.id === orderId;
+    const values = keep && sameOrder ? captureInputs(keep) : {};
+    const hasEditDraft = keep && sameOrder && Object.keys(captureInputs(EDIT_INPUTS)).length > 0;
+
     state.currentOrder = order;
+    state.editBaseVersion = hasEditDraft ? baseVersion ?? state.editBaseVersion : order.version;
     renderDrawer(order);
+    for (const [id, value] of Object.entries(values)) {
+      if ($(id)) $(id).value = value;
+    }
     $("detailDrawer").classList.remove("hidden");
   }
 
+  // 抽屜內所有「帶版本鎖」動作的共同流程：失敗時也不清掉尚未送出的輸入。
+  async function runOrderAction(o, request, successMessage) {
+    let result;
+    try {
+      result = await request();
+    } catch (e) {
+      toast(e.message, true);
+      await refreshAfterAction(o.id, { keep: DRAWER_INPUTS });
+      return;
+    }
+    toast(successMessage);
+    const baseVersion = state.editBaseVersion === o.version ? result.version : null;
+    await refreshAfterAction(o.id, { keep: EDIT_INPUTS, baseVersion });
+  }
+
+  async function refreshAfterAction(orderId, options) {
+    try {
+      await Promise.all([loadBoard(), openOrder(orderId, options)]);
+    } catch (e) {
+      toast(`重新載入失敗：${e.message}`, true);
+    }
+  }
+
   function renderDrawer(o) {
+    const closed = ["completed", "archived"].includes(o.status);
     $("dOrderNo").textContent = o.order_no;
     $("dVersion").textContent = `v${o.version}`;
     $("dStatus").textContent = o.status_label;
@@ -234,7 +309,7 @@
       : `<div class="gr-item gr-resolved">✅ 全部決定性護欄檢查通過（無重量／日期／數量矛盾）</div>`;
 
     const verifySection =
-      o.status === "pending_verify" || o.unresolved_red_count > 0
+      !closed && (o.status === "pending_verify" || o.unresolved_red_count > 0)
         ? `<div class="section-card">
             <h4>人工核對放行（確認無誤後才進入待派車）</h4>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
@@ -270,7 +345,15 @@
                         <button class="btn btn-sm btn-success" data-action="confirm-cancel-ack" data-trip-id="${t.id}">登錄原司機已確認取消 ➔ 放行 ${esc(t.standby_driver)}</button>
                       </div>
                     </div>`
+                  : closed
+                  ? ""
                   : `<div class="trip-actions">
+                      ${
+                        t.status !== "completed"
+                          ? `<input type="date" class="input" style="width:150px;" id="tripDate-${t.id}" value="${esc(t.trip_date || "")}" />
+                             <button class="btn btn-sm btn-secondary" data-action="trip-date" data-trip-id="${t.id}">更新日期</button>`
+                          : ""
+                      }
                       ${
                         !t.driver
                           ? `<input class="input" style="width:130px;" placeholder="輸入司機姓名" id="drvInput-${t.id}" />
@@ -356,13 +439,13 @@
         <h4>
           <span>多車拆分 ／ 跨日回程 ／ 兩階段換車交接</span>
           ${
-            o.status !== "completed"
+            !closed
               ? `<button class="btn btn-sm btn-success" id="btnCompleteOrder">母單結案（須全數車次完成）</button>`
-              : `<span class="badge badge-green">已結案</span>`
+              : `<span class="badge badge-green">已結案，內容與車次已鎖定</span>`
           }
         </h4>
         ${tripsHtml}
-        <form id="addTripForm" class="form-grid" style="margin-top:10px;padding-top:10px;border-top:1px dashed #cbd5e1;">
+        <form id="addTripForm" class="form-grid ${closed ? "hidden" : ""}" style="margin-top:10px;padding-top:10px;border-top:1px dashed #cbd5e1;">
           <div class="field">
             <label>去程／回程</label>
             <select id="tLegType" class="input">
@@ -405,9 +488,9 @@
         ${itemsSummary}
       </div>
 
-      <div class="section-card">
+      <div class="section-card ${closed ? "hidden" : ""}">
         <h4>
-          <span>編輯訂單（內建樂觀鎖 v${o.version} 防覆蓋）</span>
+          <span>編輯訂單（內建樂觀鎖 v${state.editBaseVersion} 防覆蓋）</span>
           <button class="btn btn-sm btn-outline" id="btnSimulateConflict" type="button">測試多人同時改單衝突 (409)</button>
         </h4>
         <form id="editOrderForm" class="form-grid">
@@ -421,7 +504,7 @@
           <div class="field"><label>回程日</label><input type="date" id="eReturnDate" class="input" value="${esc(o.return_date || "")}" /></div>
           <div class="field field-full"><label>備註</label><input id="eNote" class="input" value="${esc(o.note)}" /></div>
           <div class="field-full" style="text-align:right;">
-            <button type="submit" class="btn btn-primary">儲存修改（帶入版本 v${o.version}）</button>
+            <button type="submit" class="btn btn-primary">儲存修改（帶入版本 v${state.editBaseVersion}）</button>
           </div>
         </form>
       </div>
@@ -440,87 +523,56 @@
 
     $("btnDrawerPushRemind")?.addEventListener("click", async () => {
       try {
-        const log = await api("/api/push/remind", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ order_id: o.id, dry_run: true, actor: actor() }),
-        });
+        const log = await sendJson("/api/push/remind", { order_id: o.id, dry_run: true });
         toast(`已產生單向 LINE 推播預覽（${log.status}）並留存紀錄！`);
-        await openOrder(o.id);
+        await openOrder(o.id, { keep: DRAWER_INPUTS });
       } catch (e) {
         toast(e.message, true);
       }
     });
 
-    $("btnMarkNotified")?.addEventListener("click", async () => {
-      try {
-        await api(`/api/orders/${o.id}/notified`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actor: actor() }),
-        });
-        toast("已標記通知最新版！");
-        await Promise.all([loadBoard(), openOrder(o.id)]);
-      } catch (e) {
-        toast(e.message, true);
-      }
+    $("btnMarkNotified")?.addEventListener("click", () =>
+      runOrderAction(
+        o,
+        () => sendJson(`/api/orders/${o.id}/notified`, { version: o.version }),
+        "已標記通知最新版！"
+      )
+    );
+
+    $("btnVerifyOrder")?.addEventListener("click", () => {
+      const note = $("verifyNoteInput")?.value || "";
+      return runOrderAction(
+        o,
+        () => sendJson(`/api/orders/${o.id}/verify`, { version: o.version, resolution_note: note }),
+        "已完成人工核對！"
+      );
     });
 
-    $("btnVerifyOrder")?.addEventListener("click", async () => {
-      try {
-        const note = $("verifyNoteInput")?.value || "";
-        await api(`/api/orders/${o.id}/verify`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ version: o.version, resolution_note: note, actor: actor() }),
-        });
-        toast("已完成人工核對，訂單進入「待派車」！");
-        await Promise.all([loadBoard(), openOrder(o.id)]);
-      } catch (e) {
-        toast(e.message, true);
-      }
-    });
+    $("btnCompleteOrder")?.addEventListener("click", () =>
+      runOrderAction(
+        o,
+        () => sendJson(`/api/orders/${o.id}/complete`, { version: o.version }),
+        "全數車次完成，母單已正式結案！"
+      )
+    );
 
-    $("btnCompleteOrder")?.addEventListener("click", async () => {
-      try {
-        await api(`/api/orders/${o.id}/complete`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ version: o.version, actor: actor() }),
-        });
-        toast("全數車次完成，母單已正式結案！");
-        await Promise.all([loadBoard(), openOrder(o.id)]);
-      } catch (e) {
-        toast(e.message, true);
-      }
-    });
-
-    $("addTripForm")?.addEventListener("submit", async (ev) => {
+    $("addTripForm")?.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      try {
-        await api(`/api/orders/${o.id}/trips`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            leg_type: $("tLegType").value,
-            truck_type: $("tTruckType").value,
-            fleet_type: $("tFleetType").value,
-            trip_date: $("tTripDate").value || null,
-            driver: $("tDriver").value,
-            load_note: $("tLoadNote").value,
-            actor: actor(),
-          }),
-        });
-        toast("已新增車次！");
-        await Promise.all([loadBoard(), openOrder(o.id)]);
-      } catch (e) {
-        toast(e.message, true);
-      }
+      const trip = {
+        version: o.version,
+        leg_type: $("tLegType").value,
+        truck_type: $("tTruckType").value,
+        fleet_type: $("tFleetType").value,
+        trip_date: $("tTripDate").value || null,
+        driver: $("tDriver").value,
+        load_note: $("tLoadNote").value,
+      };
+      return runOrderAction(o, () => sendJson(`/api/orders/${o.id}/trips`, trip), "已新增車次！");
     });
 
     $("editOrderForm")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      await submitOrderEdit(o.id, o.version);
+      await submitOrderEdit(o.id, state.editBaseVersion);
     });
 
     $("btnSimulateConflict")?.addEventListener("click", async () => {
@@ -528,54 +580,69 @@
     });
 
     $("drawerContent").querySelectorAll("[data-action]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const act = btn.dataset.action;
         const tripId = Number(btn.dataset.tripId);
-        try {
-          if (act === "assign-driver") {
-            const drv = $(`drvInput-${tripId}`)?.value.trim();
-            if (!drv) return toast("請先輸入司機姓名", true);
-            await api(`/api/trips/${tripId}`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ driver: drv, actor: actor() }),
-            });
-            toast(`已指派司機「${drv}」！`);
-          } else if (act === "trip-status") {
-            await api(`/api/trips/${tripId}`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ status: btn.dataset.status, actor: actor() }),
-            });
-            toast("已更新車次狀態！");
-          } else if (act === "start-handoff") {
-            const standby = window.prompt("請輸入接手待命的新司機姓名（原司機未確認取消前將鎖定禁止出車）：", "劉建宏");
-            if (!standby) return;
-            await api(`/api/trips/${tripId}/handoff/initiate`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ standby_driver: standby, reason: "現場臨時換車調度", actor: actor() }),
-            });
-            toast(`已進入兩階段換車鎖定：待原司機確認取消後才放行 ${standby}`);
-          } else if (act === "test-release") {
-            await api(`/api/trips/${tripId}/handoff/release`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ actor: actor() }),
-            });
-          } else if (act === "confirm-cancel-ack") {
-            await api(`/api/trips/${tripId}/handoff/confirm-cancel-ack`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ note: "原司機已電話／LINE 回覆取消確認", actor: actor() }),
-            });
-            toast("已登錄原司機取消確認 ➔ 正式解鎖放行新司機！");
-          }
-          await Promise.all([loadBoard(), openOrder(o.id)]);
-        } catch (e) {
-          toast(e.message, true);
-          await openOrder(o.id);
+        const tripUrl = `/api/trips/${tripId}`;
+        const version = o.version;
+
+        if (act === "assign-driver") {
+          const driver = $(`drvInput-${tripId}`)?.value.trim();
+          if (!driver) return toast("請先輸入司機姓名", true);
+          return runOrderAction(
+            o,
+            () => sendJson(tripUrl, { version, driver }, "PATCH"),
+            `已指派司機「${driver}」！`
+          );
         }
+        if (act === "trip-date") {
+          const tripDate = $(`tripDate-${tripId}`)?.value;
+          if (!tripDate) return toast("請先選擇車次日期", true);
+          return runOrderAction(
+            o,
+            () => sendJson(tripUrl, { version, trip_date: tripDate }, "PATCH"),
+            "已更新車次日期！"
+          );
+        }
+        if (act === "trip-status") {
+          return runOrderAction(
+            o,
+            () => sendJson(tripUrl, { version, status: btn.dataset.status }, "PATCH"),
+            "已更新車次狀態！"
+          );
+        }
+        if (act === "start-handoff") {
+          const standby = window.prompt("請輸入接手待命的新司機姓名（原司機未確認取消前將鎖定禁止出車）：", "劉建宏");
+          if (!standby) return undefined;
+          const body = { version, standby_driver: standby, reason: "現場臨時換車調度" };
+          return runOrderAction(
+            o,
+            () => sendJson(`${tripUrl}/handoff/initiate`, body),
+            `已進入兩階段換車鎖定：待原司機確認取消後才放行 ${standby}`
+          );
+        }
+        if (act === "test-release") {
+          return runOrderAction(
+            o,
+            () => sendJson(`${tripUrl}/handoff/release`, { version }),
+            "此車次目前沒有換車鎖定"
+          );
+        }
+        if (act === "confirm-cancel-ack") {
+          const trip = o.trips.find((t) => t.id === tripId);
+          const body = {
+            version,
+            expected_previous_driver: trip.driver,
+            expected_standby_driver: trip.standby_driver,
+            note: "原司機已電話／LINE 回覆取消確認",
+          };
+          return runOrderAction(
+            o,
+            () => sendJson(`${tripUrl}/handoff/confirm-cancel-ack`, body),
+            "已登錄原司機取消確認 ➔ 正式解鎖放行新司機！"
+          );
+        }
+        return undefined;
       });
     });
   }
@@ -600,42 +667,38 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(draft),
       });
-      toast("訂單已更新並升級版本！");
-      await Promise.all([loadBoard(), openOrder(orderId)]);
     } catch (e) {
-      if (e.status === 409 && e.code === "VERSION_CONFLICT" && e.latest) {
-        state.pendingConflict = { orderId, draft, latest: e.latest };
-        $("conflictMessage").textContent = e.message;
-        $("conflictDraftPre").textContent = JSON.stringify(
-          {
-            客戶: draft.customer,
-            路線: `${draft.origin} → ${draft.destination}`,
-            出車日: draft.ship_date,
-            表頭總重: draft.stated_weight,
-            板箱: draft.pallet_text,
-            備註: draft.note,
-          },
-          null,
-          2
-        );
-        $("conflictLatestPre").textContent = JSON.stringify(
-          {
-            版本: `v${e.latest.version}`,
-            客戶: e.latest.customer,
-            路線: `${e.latest.origin} → ${e.latest.destination}`,
-            出車日: e.latest.ship_date,
-            表頭總重: e.latest.stated_weight,
-            板箱: e.latest.pallet_text,
-            備註: e.latest.note,
-          },
-          null,
-          2
-        );
-        $("conflictModal").classList.remove("hidden");
-      } else {
-        toast(e.message, true);
-      }
+      handleEditError(orderId, draft, e);
+      return;
     }
+    toast("訂單已更新並升級版本！");
+    await refreshAfterAction(orderId);
+  }
+
+  // 第一次儲存與「覆寫到最新版」共用：再次衝突時會換上更新的最新版，草稿仍完整保留。
+  function handleEditError(orderId, draft, e) {
+    if (e.status !== 409 || e.code !== "VERSION_CONFLICT" || !e.latest) {
+      toast(e.message, true);
+      return;
+    }
+    state.pendingConflict = { orderId, draft, latest: e.latest };
+    $("conflictMessage").textContent = e.message;
+    const summarize = (order) => ({
+      客戶: order.customer,
+      路線: `${order.origin} → ${order.destination}`,
+      出車日: order.ship_date,
+      回程日: order.return_date,
+      表頭總重: order.stated_weight,
+      板箱: order.pallet_text,
+      備註: order.note,
+    });
+    $("conflictDraftPre").textContent = JSON.stringify(summarize(draft), null, 2);
+    $("conflictLatestPre").textContent = JSON.stringify(
+      { 版本: `v${e.latest.version}`, ...summarize(e.latest) },
+      null,
+      2
+    );
+    $("conflictModal").classList.remove("hidden");
   }
 
   // ---------------------------------------------------------------- Intake Modal
@@ -688,6 +751,8 @@
     $("fNote").value = d.note || "";
     $("fSource").value = d.source || "manual";
     $("fAttachmentId").value = d.attachment_id ?? "";
+    // 建單時的原始訊息取自這一欄；Excel／圖片解析後也要同步，才不會存到上一張單的文字。
+    $("intakeRawText").value = d.source_text || "";
     state.draftItems = (d.items || []).map((x) => ({ ...x }));
     renderDraftItems();
 
@@ -794,7 +859,10 @@
 
     $("btnNewOrder").addEventListener("click", () => {
       $("createOrderForm").reset();
-      $("fShipDate").value = new Date().toISOString().slice(0, 10);
+      $("intakeRawText").value = "";
+      $("intakeExcelFile").value = "";
+      $("intakeImageFile").value = "";
+      $("fShipDate").value = taipeiToday();
       $("fSource").value = "manual";
       $("fAttachmentId").value = "";
       $("parseBanner").classList.add("hidden");
@@ -889,7 +957,9 @@
           source: $("fSource").value || "manual",
           source_text: $("intakeRawText").value || "",
           attachment_id: $("fAttachmentId").value ? Number($("fAttachmentId").value) : null,
-          items: state.draftItems.filter((x) => x.name || x.weight_kg !== null || x.quantity !== null),
+          items: state.draftItems.filter(
+            (x) => x.name || x.pallet_text || x.weight_kg !== null || x.quantity !== null
+          ),
           actor: actor(),
         };
         const created = await api("/api/orders", {
@@ -928,10 +998,15 @@
 
     $("btnResetDemo").addEventListener("click", async () => {
       if (!window.confirm("確定要重設為 5 筆虛構示範情境嗎？（會先自動備份目前 SQLite 資料庫）")) return;
-      await api("/api/demo/reset", { method: "POST" });
-      $("detailDrawer").classList.add("hidden");
-      toast("已還原 5 筆虛構示範情境！");
-      await loadBoard();
+      try {
+        await api("/api/demo/reset", { method: "POST" });
+        $("detailDrawer").classList.add("hidden");
+        state.currentOrder = null; // 重設後編號會重複使用，不可把舊單草稿套到新單
+        toast("已還原 5 筆虛構示範情境！");
+        await loadBoard();
+      } catch (e) {
+        toast(e.message, true);
+      }
     });
 
     $("btnReloadLatest").addEventListener("click", async () => {
@@ -942,14 +1017,21 @@
     $("btnRetryWithLatest").addEventListener("click", async () => {
       if (!state.pendingConflict) return;
       const { orderId, draft, latest } = state.pendingConflict;
+      const btn = $("btnRetryWithLatest");
+      btn.disabled = true; // 避免連點造成自己跟自己衝突
+      try {
+        await sendJson(`/api/orders/${orderId}`, { ...draft, version: latest.version }, "PATCH");
+      } catch (e) {
+        // 失敗時保持比對視窗開啟，草稿不會遺失
+        handleEditError(orderId, draft, e);
+        return;
+      } finally {
+        btn.disabled = false;
+      }
+      state.pendingConflict = null;
       $("conflictModal").classList.add("hidden");
-      await api(`/api/orders/${orderId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...draft, version: latest.version }),
-      });
       toast(`已以最新版 v${latest.version} 為基準合併存檔！`);
-      await Promise.all([loadBoard(), openOrder(orderId)]);
+      await refreshAfterAction(orderId);
     });
 
     loadBoard().catch((e) => toast(`載入失敗：${e.message}`, true));

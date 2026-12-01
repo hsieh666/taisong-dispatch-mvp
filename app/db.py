@@ -1,6 +1,7 @@
 """SQLite 存取：WAL 模式、完整交易、版本衝突錯誤與操作紀錄。"""
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from . import clock
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "taisong.db"
@@ -52,6 +55,8 @@ CREATE TABLE IF NOT EXISTS orders (
     verified_at     TEXT,
     post_1630       INTEGER NOT NULL DEFAULT 0,
     post_1630_at    TEXT,
+    -- 1 代表已派出的司機還沒被告知最新內容；只有「標記已通知」能清除。
+    notify_pending  INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     -- 單號每年會重複（#1201-001），所以唯一性以「日期＋流水號」為準。
@@ -144,7 +149,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_order ON audit_logs(order_id);
 
 
 class AppError(Exception):
-    """可預期的業務錯誤；main.py 會轉成 JSON，有 action 時另外寫入操作紀錄。"""
+    """可預期的業務錯誤；main.py 會轉成 JSON，有 action 時由 transaction() 在復原後另外寫入操作紀錄。"""
 
     status_code = 400
     default_code = "bad_request"
@@ -158,6 +163,7 @@ class AppError(Exception):
         trip_id: int | None = None,
         actor: str = "",
         action: str = "",
+        audit_detail: str = "",
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -166,6 +172,7 @@ class AppError(Exception):
         self.trip_id = trip_id
         self.actor = actor
         self.action = action
+        self.audit_detail = audit_detail or message
 
 
 class NotFoundError(AppError):
@@ -183,6 +190,11 @@ class ConflictError(AppError):
 
     status_code = 409
     default_code = "conflict"
+
+
+class BackupFailedError(AppError):
+    status_code = 500
+    default_code = "BACKUP_FAILED"
 
 
 def db_path() -> Path:
@@ -206,6 +218,16 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
     finally:
         conn.close()
+    _migrate()
+
+
+def _migrate() -> None:
+    """CREATE TABLE IF NOT EXISTS 不會替舊資料庫加欄位，需在此補上。"""
+    with transaction() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+        if "notify_pending" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN notify_pending INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE orders SET notify_pending = 1 WHERE status = 'changed_notify'")
 
 
 @contextmanager
@@ -216,12 +238,26 @@ def transaction() -> Iterator[sqlite3.Connection]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
-        except BaseException:
+        except BaseException as exc:
             conn.execute("ROLLBACK")
+            if isinstance(exc, AppError) and exc.action:
+                _audit_rejection(conn, exc)
             raise
         conn.execute("COMMIT")
     finally:
         conn.close()
+
+
+def _audit_rejection(conn: sqlite3.Connection, exc: AppError) -> None:
+    """業務資料已復原後，用獨立的短交易留下「拒絕操作」紀錄；寫入失敗不可蓋掉原本的錯誤。"""
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        audit(conn, exc.action, exc.actor, exc.audit_detail, exc.order_id, exc.trip_id)
+        conn.execute("COMMIT")
+    except sqlite3.Error:
+        logger.exception("無法寫入拒絕操作紀錄：%s", exc.action)
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 @contextmanager
