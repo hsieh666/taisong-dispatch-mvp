@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ASSETS_DIR="${LINE_BENCH_ASSETS:-/home/hsieh666/line_bench}"
+ASSETS_DIR="${LINE_BENCH_ASSETS:-$HOME/line_bench}"
 BIN="${ASSETS_DIR}/engines/prism/llama-prism-b12232-f702476/llama-server"
 MODEL="${ASSETS_DIR}/models/bonsai-27b/Bonsai-27B-Q1_0.gguf"
 MMPROJ="${ASSETS_DIR}/models/bonsai-27b/Bonsai-27B-mmproj-Q8_0.gguf"

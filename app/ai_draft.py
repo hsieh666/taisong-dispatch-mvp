@@ -20,7 +20,7 @@ from . import db, guardrails, parsers
 DEFAULT_BONSAI_URL = "http://127.0.0.1:8088"
 BONSAI_MODEL_LABEL = "1-bit Bonsai 27B (本機)"
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_DEFAULT_ASSETS_DIR = Path("/home/hsieh666/line_bench")
+_DEFAULT_ASSETS_DIR = Path.home() / "line_bench"
 
 _proc_lock = threading.Lock()
 _managed_proc: subprocess.Popen[bytes] | None = None
