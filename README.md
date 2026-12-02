@@ -43,6 +43,29 @@ python3 -m venv .venv
 
 ---
 
+## 📡 LINE 收件匣（選用）
+
+不設定也能照常使用。要讓 LINE 群組訊息自動出現在看板上：
+
+1. 依 [`relay/README.md`](relay/README.md) 把中繼站部署到 Cloudflare（免固定 IP、辦公室不用開對外連線）。
+2. 啟動看板時帶入中繼站網址與金鑰：
+   ```bash
+   LINE_RELAY_URL=https://taisong-line-relay.你的帳號.workers.dev LINE_RELAY_KEY=你的金鑰 ./start_mvp.sh
+   ```
+   選填：`LINE_POLL_SECONDS`（拉取間隔，預設 10 秒）、`LINE_CHANNEL_ACCESS_TOKEN`（下載群組圖片與檔案）。
+3. 打開「📡 LINE 收件匣 → 群組角色設定」，把要收單的群組設為 專車／客戶／大車／小車（新群組預設「忽略、僅留紀錄」）。
+
+運作規則：
+- 收件匣的訊息按「一鍵轉成訂單」會帶入草稿，仍走一般建單、自動核對與人工核對流程。
+- 看板產生的 `#單號 v版本` 訊息貼回群組時會自動過濾（防迴圈），只綁定到該單，不進收件匣。
+- 有人回覆已綁定的訊息（或提到單號），訂單卡片會亮「💬 新 LINE 回覆」，**不會自動改單**，也不會跟正在改單的同事衝突。
+
+> **必須單一程序執行**：`start_mvp.sh` 已固定 `--workers 1`。自行啟動 uvicorn 時請勿加多個 worker，否則會重複拉取。
+>
+> 示範模式下可在收件匣的「示範模擬」頁籤，不連網體驗叫車進件、防迴圈綁單與客戶回覆改期三種情境。
+
+---
+
 ## 12 月現場試記包（`field_pack/`）
 - `field_pack/來源批次表.xlsx`、`field_pack/事件例外表.xlsx`：現場兩週試記用 Excel（含下拉選單與自動統計摘要頁）。
 - `field_pack/analyze_field.py`：讀取兩張試記表產出統計檢討報告。

@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai_draft, clock, db, parsers, seed, service
+from . import ai_draft, clock, db, line_ingest, line_relay, parsers, seed, service
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -30,9 +30,12 @@ async def lifespan(_: FastAPI):
     db.init_db()
     if demo_mode_enabled():
         seed.ensure_seeded()
+    # 沒設定 LINE_RELAY_URL／LINE_RELAY_KEY 時不會啟動任何背景工作。
+    line_relay.start_from_env()
     try:
         yield
     finally:
+        line_relay.stop()
         ai_draft.stop_local_bonsai()
 
 
@@ -87,6 +90,8 @@ class OrderCreatePayload(BaseModel):
     source_text: str = ""
     attachment_id: int | None = None
     items: list[ItemPayload] = Field(default_factory=list)
+    # 由 LINE 收件匣一鍵轉單時帶入；建單與標記已轉單在同一個交易完成。
+    line_event_id: str | None = None
     actor: str = "內勤調度員"
 
 
@@ -184,6 +189,20 @@ class VersionedActorPayload(ActorPayload):
     version: int | None = None
 
 
+class LineGroupPayload(BaseModel):
+    name: str | None = Field(default=None, max_length=60)
+    role: Literal["ignored", "專車", "客戶", "大車", "小車"] | None = None
+    actor: str = "內勤調度員"
+
+
+class MarkConvertedPayload(ActorPayload):
+    order_id: int
+
+
+class LineSimulatePayload(ActorPayload):
+    scenario: Literal["new_order", "echo_loop", "reply_change"]
+
+
 # ---------------------------------------------------------------- Health & Board
 @app.get("/api/sync/token")
 def api_sync_token():
@@ -211,13 +230,17 @@ def health():
     orders = service.list_orders(include_archived=False)
     snaps = service.list_snapshots()
     bonsai = ai_draft.bonsai_health()
+    pending_line = service.sync_token()["pending_line_events"]
     return {
         "ok": True,
         "now": clock.now_iso(),
         "today": clock.today().isoformat(),
         "demo_mode": demo_mode_enabled(),
         "bonsai": bonsai,
+        "line_relay": line_relay.status(),
+        "pending_line_events": pending_line,
         "stats": {
+            "line_reply_unread_orders": sum(1 for o in orders if o["line_reply_unread"] > 0),
             "total_active": len(orders),
             "pending_verify": sum(1 for o in orders if o["status"] == "pending_verify"),
             "red_alert_orders": sum(1 for o in orders if o["unresolved_red_count"] > 0),
@@ -379,6 +402,44 @@ async def api_parse_image(file: UploadFile = File(...), use_ai: bool = Form(defa
     )
     result["draft"]["attachment_id"] = att_id
     return result
+
+
+# ---------------------------------------------------------------- LINE 收件匣（中繼站拉取 + 群組角色 + 一鍵轉單）
+@app.get("/api/line/inbox")
+def api_line_inbox(status: Literal["pending", "all"] = "pending"):
+    return {**line_ingest.list_inbox(status), "relay_status": line_relay.status()}
+
+
+@app.patch("/api/line/groups/{group_id}")
+def api_line_group_update(group_id: str, payload: LineGroupPayload):
+    return line_ingest.update_group(group_id, name=payload.name, role=payload.role, actor=payload.actor)
+
+
+@app.post("/api/line/events/{event_id}/draft")
+def api_line_event_draft(event_id: str):
+    return line_ingest.build_draft_from_event(event_id)
+
+
+@app.post("/api/line/events/{event_id}/ignore")
+def api_line_event_ignore(event_id: str, payload: ActorPayload):
+    return line_ingest.ignore_event(event_id, actor=payload.actor)
+
+
+@app.post("/api/line/events/{event_id}/mark-converted")
+def api_line_event_mark_converted(event_id: str, payload: MarkConvertedPayload):
+    return line_ingest.mark_event_converted(event_id, payload.order_id, actor=payload.actor)
+
+
+@app.post("/api/orders/{order_id}/clear-line-replies")
+def api_clear_line_replies(order_id: int, payload: ActorPayload):
+    return line_ingest.clear_order_line_replies(order_id, actor=payload.actor)
+
+
+@app.post("/api/line/simulate")
+def api_line_simulate(payload: LineSimulatePayload):
+    if not demo_mode_enabled():
+        raise db.ForbiddenError("正式使用時不提供 LINE 示範模擬。", code="DEMO_MODE_DISABLED")
+    return line_ingest.simulate_scenario(payload.scenario)
 
 
 # ---------------------------------------------------------------- Snapshots, Push & Export

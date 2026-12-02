@@ -19,6 +19,7 @@
     <div class="topbar-actions">
       <div id="aiStatusPill" class="pill pill-muted" title="草稿辨識連線狀態">草稿辨識檢查中…</div>
       <button class="btn btn-sm btn-outline hidden" id="btnToggleAi" type="button">⚡ 啟動本機 AI</button>
+      <button class="btn btn-secondary" id="btnOpenLineInbox" type="button" title="LINE 收件匣">📡 LINE 收件匣 <span id="lineInboxCount" class="count-badge hidden">0</span></button>
       <button class="btn btn-secondary" id="btnOpenRoster">📋 產生大車／小車總表</button>
       <button class="btn btn-secondary" id="btnOpenSnapshots">16:30 快照 / 異動</button>
       <button class="btn btn-secondary" id="btnOpenPushLogs">LINE 推播紀錄</button>
@@ -195,6 +196,7 @@
         <form id="createOrderForm" class="form-grid">
           <input type="hidden" id="fSource" value="manual" />
           <input type="hidden" id="fAttachmentId" value="" />
+          <input type="hidden" id="fLineEventId" value="" />
           <div class="field">
             <label>客戶名稱 *</label>
             <input type="text" id="fCustomer" class="input" required placeholder="例如：北區電子廠 A" />
@@ -365,6 +367,47 @@
         <p id="rosterCounts" class="banner" role="status"></p>
         <textarea id="rosterText" class="input roster-text" readonly aria-label="可複製的 LINE 總表"></textarea>
         <div class="modal-footer"><button id="btnCopyRoster" class="btn btn-primary" disabled>一鍵複製總表貼 LINE</button></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LINE 收件匣 -->
+  <div class="modal-backdrop hidden" id="lineInboxModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="lineInboxTitle">
+      <div class="modal-header">
+        <h3 id="lineInboxTitle">📡 LINE 收件匣</h3>
+        <button class="icon-btn" data-close="lineInboxModal" aria-label="關閉收件匣">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="lineRelayStatus" class="banner" role="status">讀取中…</p>
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="lineTabPending" type="button">待處理訊息</button>
+          <button class="tab-btn" data-tab="lineTabGroups" type="button">群組角色設定</button>
+          <button class="tab-btn hidden" data-demo-only data-tab="lineTabDemo" type="button">示範模擬</button>
+        </div>
+
+        <div class="tab-panel" id="lineTabPending">
+          <div id="linePendingList"></div>
+          <details class="section-card line-history" id="lineHistoryBox">
+            <summary>最近紀錄（已綁單／回覆／已轉單／忽略）</summary>
+            <div id="lineHistoryList"></div>
+          </details>
+        </div>
+
+        <div class="tab-panel hidden" id="lineTabGroups">
+          <p class="muted">新群組一律先「忽略（僅紀錄）」。設定為專車／客戶／大車／小車後，該群組的文字、圖片與檔案才會進入待處理訊息。</p>
+          <div id="lineGroupsList"></div>
+        </div>
+
+        <div class="tab-panel hidden" id="lineTabDemo">
+          <p class="muted">不需連網，模擬 LINE 群組訊息進來的三種情況：</p>
+          <div class="line-demo-actions">
+            <button class="btn btn-primary" type="button" data-line-action="simulate" data-line-sim="new_order">1. 模擬專車群叫車進收件匣</button>
+            <button class="btn btn-secondary" type="button" data-line-action="simulate" data-line-sim="echo_loop">2. 模擬貼回 #1201-001 防迴圈綁定</button>
+            <button class="btn btn-amber" type="button" data-line-action="simulate" data-line-sim="reply_change">3. 模擬客戶回覆 #1201-001 改期</button>
+          </div>
+          <p id="lineDemoResult" class="banner hidden" role="status"></p>
+        </div>
       </div>
     </div>
   </div>

@@ -10,7 +10,7 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from . import clock, db, guardrails, line_format
+from . import clock, db, guardrails, line_format, line_ingest
 from . import textutil as tu
 
 
@@ -30,12 +30,18 @@ FLEETS = ("大車", "小車")
 
 
 # ---------------------------------------------------------------- 讀取與組裝
-def sync_token() -> dict[str, str]:
+def sync_token() -> dict[str, Any]:
     with db.reading() as conn:
         row = conn.execute("""SELECT
             (SELECT COALESCE(MAX(id), 0) FROM audit_logs) AS audit_id,
-            (SELECT COALESCE(MAX(updated_at), '') FROM orders) AS order_updated""").fetchone()
-    return {"token": f"{row['audit_id']}:{row['order_updated']}", "now": clock.now_iso()}
+            (SELECT COALESCE(MAX(updated_at), '') FROM orders) AS order_updated,
+            (SELECT COALESCE(MAX(rowid), 0) FROM line_events) AS line_max,
+            (SELECT COUNT(*) FROM line_events WHERE status = 'pending') AS line_pending""").fetchone()
+    token = f"{row['audit_id']}:{row['order_updated']}"
+    if row["line_max"]:
+        # 新 LINE 訊息進來或收件匣有變動時，看板 8 秒內就會重新整理。
+        token += f":L{row['line_max']}-{row['line_pending']}"
+    return {"token": token, "now": clock.now_iso(), "pending_line_events": row["line_pending"]}
 
 
 def get_attachment(attachment_id: int) -> dict[str, Any]:
@@ -161,6 +167,8 @@ def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit:
     order["post_1630"] = bool(order.get("post_1630"))
     order["verified"] = bool(order.get("verified"))
     order["notify_pending"] = bool(order.get("notify_pending"))
+    order["line_reply_unread"] = int(order.get("line_reply_unread") or 0)
+    order["last_line_reply_at"] = order.get("last_line_reply_at")
     order["computed_weight"] = guardrails.computed_weight(items)
     order["unresolved_red_count"] = len(guardrails.unresolved_reds(findings))
     order["yellow_count"] = sum(1 for f in findings if f.get("level") == "yellow")
@@ -177,6 +185,12 @@ def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit:
         order["audit_logs"] = db.rows(
             conn,
             "SELECT * FROM audit_logs WHERE order_id = ? ORDER BY id DESC LIMIT 60",
+            (order["id"],),
+        )
+        order["line_replies"] = db.rows(
+            conn,
+            "SELECT event_id, msg_type, raw_text, status, note, received_at FROM line_events "
+            "WHERE linked_order_id = ? ORDER BY received_at DESC, rowid DESC LIMIT 20",
             (order["id"],),
         )
     return order
@@ -568,6 +582,9 @@ def create_order(data: dict[str, Any], actor: str = "內勤調度員") -> dict[s
         if post_1630:
             detail += "［16:30 快照後新增］"
         db.audit(conn, "order_created", actor, detail, order_id=order_id)
+        if line_event_id := str(data.get("line_event_id") or "").strip():
+            # 與建單同一個交易：訊息已被別人轉過單就整筆復原，不會重複建單。
+            line_ingest.mark_converted_in(conn, line_event_id, order_id, actor)
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         assert row is not None
         return _hydrate_order(conn, row, include_audit=True)

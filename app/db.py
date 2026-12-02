@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS orders (
     post_1630_at    TEXT,
     -- 1 代表已派出的司機還沒被告知最新內容；只有「標記已通知」能清除。
     notify_pending  INTEGER NOT NULL DEFAULT 0,
+    -- LINE 群組有人回覆這張單的訊息：只亮提示，不動狀態與版本（不會造成改單衝突）。
+    line_reply_unread   INTEGER NOT NULL DEFAULT 0,
+    last_line_reply_at  TEXT,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     -- 單號每年會重複（#1201-001），所以唯一性以「日期＋流水號」為準。
@@ -147,6 +150,44 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_order ON audit_logs(order_id);
+
+-- LINE 群組：新群組一律先「忽略（僅紀錄）」，內勤設定角色後才會進收件匣。
+CREATE TABLE IF NOT EXISTS line_groups (
+    group_id    TEXT PRIMARY KEY,
+    name        TEXT NOT NULL DEFAULT '',
+    role        TEXT NOT NULL DEFAULT 'ignored'
+                    CHECK (role IN ('ignored', '專車', '客戶', '大車', '小車')),
+    updated_at  TEXT NOT NULL
+);
+
+-- event_id 用 LINE 的 webhookEventId，重送的同一事件自然只會存一次。
+CREATE TABLE IF NOT EXISTS line_events (
+    event_id            TEXT PRIMARY KEY,
+    group_id            TEXT NOT NULL DEFAULT '',
+    user_id             TEXT NOT NULL DEFAULT '',
+    message_id          TEXT NOT NULL DEFAULT '',
+    quoted_message_id   TEXT NOT NULL DEFAULT '',
+    msg_type            TEXT NOT NULL DEFAULT 'text',
+    raw_text            TEXT NOT NULL DEFAULT '',
+    attachment_id       INTEGER REFERENCES attachments(id),
+    status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+                            'pending', 'converted', 'bound_order', 'reply_noted', 'ignored')),
+    linked_order_id     INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    note                TEXT NOT NULL DEFAULT '',
+    received_at         TEXT NOT NULL,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_line_events_status ON line_events(status, received_at);
+CREATE INDEX IF NOT EXISTS idx_line_events_order ON line_events(linked_order_id);
+
+-- 哪一則 LINE 訊息屬於哪一張單：有人「回覆」這則訊息時，就知道是在講哪張單。
+CREATE TABLE IF NOT EXISTS order_line_messages (
+    message_id      TEXT PRIMARY KEY,
+    order_id        INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    bound_reason    TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_line_messages_order ON order_line_messages(order_id);
 """
 
 
@@ -230,6 +271,10 @@ def _migrate() -> None:
         if "notify_pending" not in columns:
             conn.execute("ALTER TABLE orders ADD COLUMN notify_pending INTEGER NOT NULL DEFAULT 0")
             conn.execute("UPDATE orders SET notify_pending = 1 WHERE status = 'changed_notify'")
+        if "line_reply_unread" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN line_reply_unread INTEGER NOT NULL DEFAULT 0")
+        if "last_line_reply_at" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN last_line_reply_at TEXT")
         trip_columns = {row["name"] for row in conn.execute("PRAGMA table_info(trips)")}
         if "executing_fleet" not in trip_columns:
             conn.execute("ALTER TABLE trips ADD COLUMN executing_fleet TEXT NOT NULL DEFAULT ''")

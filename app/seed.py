@@ -29,7 +29,8 @@ def seed_demo_data(backup_first: bool = True) -> dict:
             ) from exc
 
     with db.transaction() as conn:
-        for tbl in ("push_logs", "audit_logs", "snapshots", "trips", "order_items", "orders", "attachments"):
+        # LINE 收件紀錄引用訂單與附件，要先清；群組角色設定屬於系統設定，保留不動。
+        for tbl in ("line_events", "order_line_messages", "push_logs", "audit_logs", "snapshots", "trips", "order_items", "orders", "attachments"):
             conn.execute(f"DELETE FROM {tbl}")
             conn.execute("DELETE FROM sqlite_sequence WHERE name = ?", (tbl,))
 

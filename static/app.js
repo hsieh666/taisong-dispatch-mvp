@@ -23,6 +23,9 @@
   const tripLabels = { pending: "待派車", dispatched: "已派未確認", acked: "司機已確認", in_transit: "運送中", completed: "已完成" };
   const sourceLabels = { manual: "手動登錄", line_text: "LINE 訊息", excel: "客戶 Excel", image: "貨物照片", image_manual: "貨物照片", bonsai_27b_draft: "文字辨識草稿", bonsai_27b_image_draft: "圖片辨識草稿" };
   const pushLabels = { preview: "預覽未發送", sent: "已發送", failed: "發送失敗", not_configured: "尚未設定發送" };
+  const lineRoleLabels = { ignored: "忽略（僅紀錄）", 專車: "專車", 客戶: "客戶", 大車: "大車", 小車: "小車" };
+  const lineStatusLabels = { pending: "待處理", converted: "已轉單", bound_order: "防迴圈已綁單", reply_noted: "回覆提示", ignored: "僅紀錄" };
+  const lineTypeLabels = { text: "文字", image: "圖片", file: "檔案", sticker: "貼圖", other: "其他" };
 
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
@@ -104,6 +107,7 @@
           if (drawerDirty()) $("drawerSyncNotice").classList.remove("hidden");
           else await openOrder(state.currentOrder.id, { background: true });
         }
+        if (!$("lineInboxModal").classList.contains("hidden")) await loadLineInbox().catch(() => {});
         state.syncToken = res.token;
       }
       $("syncStatus").textContent = `最後同步 ${new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(res.now))}`;
@@ -171,6 +175,7 @@
     $("kpiUnacked").textContent = s.dispatched_unacked ?? 0;
     $("kpiPost1630").textContent = s.post_1630_count ?? 0;
     $("kpiHandoff").textContent = s.pending_handoff_count ?? 0;
+    renderLineInboxButton(h.pending_line_events ?? 0, h.line_relay || {});
 
     const pill = $("aiStatusPill");
     const aiBtn = $("btnToggleAi");
@@ -256,6 +261,7 @@
       o.has_return ? `<span class="badge badge-green">含回程</span>` : "",
       redAlerts.length ? `<span class="badge badge-red">紅燈 ${redAlerts.length}</span>` : "",
       o.has_pending_handoff ? `<span class="badge badge-orange">換車鎖定</span>` : "",
+      o.line_reply_unread > 0 ? `<span class="badge badge-line">💬 新 LINE 回覆 (${esc(o.line_reply_unread)})</span>` : "",
     ]
       .filter(Boolean)
       .join("");
@@ -503,6 +509,24 @@
         </table>`
       : `<p class="muted">無逐筆明細列</p>`;
 
+    const lineReplies = o.line_replies || [];
+    const lineRepliesHtml = lineReplies.length || o.line_reply_unread > 0
+      ? `<div class="section-card ${o.line_reply_unread > 0 ? "line-reply-unread" : ""}">
+          <h4>
+            <span>💬 LINE 群組相關訊息${o.line_reply_unread > 0 ? `（${esc(o.line_reply_unread)} 則未讀回覆）` : ""}</span>
+            ${o.line_reply_unread > 0 ? `<button class="btn btn-sm btn-success" id="btnClearLineReplies" type="button">已讀回覆</button>` : ""}
+          </h4>
+          ${o.line_reply_unread > 0 ? `<p class="muted">LINE 回覆不會自動改單；若要改期或改內容，請在下方編輯訂單後再通知。</p>` : ""}
+          <div class="line-reply-list">
+            ${lineReplies.map((r) => `<div class="line-reply-item">
+              <div><span class="badge ${r.status === "reply_noted" ? "badge-line" : ""}">${esc(lineStatusLabels[r.status] || r.status)}</span>
+                <span class="muted">${esc(r.received_at)}</span></div>
+              <div class="line-reply-text">${esc(r.raw_text)}</div>
+            </div>`).join("")}
+          </div>
+        </div>`
+      : "";
+
     const auditsHtml = (o.audit_logs || [])
       .map(
         (a) =>
@@ -527,6 +551,8 @@
         </h4>
         <pre class="line-preview">${esc(o.line_text)}</pre>
       </div>
+
+      ${lineRepliesHtml}
 
       <div class="section-card">
         <h4>派車前自動核對</h4>
@@ -670,6 +696,13 @@
       } catch (e) {
         toast(e.message, true);
       }
+    });
+
+    // 已讀只清提示、不改版本，所以不走版本鎖流程，也保留抽屜內尚未送出的輸入。
+    onBusy($("btnClearLineReplies"), "click", async () => {
+      await sendJson(`/api/orders/${o.id}/clear-line-replies`, {});
+      toast("已讀 LINE 回覆");
+      await refreshAfterAction(o.id, { keep: DRAWER_INPUTS });
     });
 
     onBusy($("btnMarkNotified"), "click", () =>
@@ -985,6 +1018,146 @@
     $("pushModal").classList.remove("hidden");
   }
 
+  // ---------------------------------------------------------------- LINE 收件匣
+  function relayStatusText(relay) {
+    if (!relay.configured) return "⚪ 尚未連接 LINE 中繼站（可先用示範模擬體驗流程）";
+    if (relay.online) return `🟢 LINE 中繼站連線中｜最後拉取 ${relay.last_pull_at || "-"}`;
+    return `🔴 LINE 中繼站暫時連不上，系統會自動重試${relay.last_error ? `（${relay.last_error}）` : ""}`;
+  }
+
+  function renderLineInboxButton(count, relay) {
+    const badge = $("lineInboxCount");
+    badge.textContent = count;
+    badge.classList.toggle("hidden", !(count > 0));
+    $("btnOpenLineInbox").title = relayStatusText(relay);
+  }
+
+  function lineGroupLabel(e) {
+    const name = e.group_name || "未命名群組";
+    return `${name}（${lineRoleLabels[e.group_role] || "忽略（僅紀錄）"}）`;
+  }
+
+  function lineEventContent(e) {
+    const attachment = e.attachment_id
+      ? String(e.attachment_mime || "").startsWith("image/")
+        ? `<a href="/api/attachments/${e.attachment_id}" target="_blank" rel="noopener"><img class="line-thumb" src="/api/attachments/${e.attachment_id}" alt="LINE 群組圖片" loading="lazy" /></a>`
+        : `<a class="btn btn-sm btn-outline" href="/api/attachments/${e.attachment_id}?download=true" download>下載附件：${esc(e.attachment_filename || "檔案")}</a>`
+      : "";
+    return `<div class="line-event-text">${esc(e.raw_text)}</div>${attachment}
+      ${e.note ? `<div class="muted line-event-note">${esc(e.note)}</div>` : ""}`;
+  }
+
+  function renderLineEvent(e, actions) {
+    return `<div class="line-event">
+      <div class="line-event-head">
+        <span><strong>${esc(lineGroupLabel(e))}</strong>｜${esc(lineTypeLabels[e.msg_type] || "其他")}</span>
+        <span class="muted">${esc(e.received_at)}</span>
+      </div>
+      ${lineEventContent(e)}
+      ${actions
+        ? `<div class="line-event-actions">
+            <button class="btn btn-sm btn-primary" type="button" data-line-action="convert" data-event-id="${esc(e.event_id)}">一鍵轉成訂單</button>
+            <button class="btn btn-sm btn-ghost" type="button" data-line-action="ignore" data-event-id="${esc(e.event_id)}">忽略</button>
+          </div>`
+        : `<div class="line-event-actions"><span class="badge ${e.status === "reply_noted" ? "badge-line" : e.status === "converted" ? "badge-green" : ""}">${esc(lineStatusLabels[e.status] || e.status)}</span>
+            ${e.linked_order_no ? `<span class="muted">→ ${esc(e.linked_order_no)}</span>` : ""}</div>`}
+    </div>`;
+  }
+
+  function renderLineGroups(groups) {
+    const box = $("lineGroupsList");
+    // 正在編輯群組名稱或角色時，背景同步不重畫，避免打到一半被清掉。
+    if (Object.keys(captureInputs("#lineGroupsList input, #lineGroupsList select")).length) return;
+    state.lineGroups = groups;
+    if (!groups.length) {
+      box.innerHTML = `<p class="muted">尚未偵測到任何 LINE 群組。把機器人加入群組並有人發言後，群組就會出現在這裡。</p>`;
+      return;
+    }
+    box.innerHTML = `<table class="line-groups-table">
+      <thead><tr><th>群組名稱（自訂）</th><th>角色</th><th>訊息數</th><th>最後訊息</th><th></th></tr></thead>
+      <tbody>${groups.map((g, idx) => `<tr>
+        <td><input class="input" id="lineGroupName-${idx}" value="${esc(g.name)}" placeholder="例如：專車叫車群" maxlength="60" /></td>
+        <td><select class="input" id="lineGroupRole-${idx}" aria-label="群組角色">
+          ${Object.entries(lineRoleLabels).map(([value, label]) => `<option value="${esc(value)}" ${g.role === value ? "selected" : ""}>${esc(label)}</option>`).join("")}
+        </select></td>
+        <td>${esc(g.event_count ?? 0)}</td>
+        <td class="muted">${esc(g.last_event_at || "-")}</td>
+        <td><button class="btn btn-sm btn-primary" type="button" data-line-action="save-group" data-idx="${idx}">儲存</button></td>
+      </tr>`).join("")}</tbody>
+    </table>`;
+  }
+
+  async function loadLineInbox() {
+    const sequence = (state.lineSequence = (state.lineSequence || 0) + 1);
+    const [pending, all] = await Promise.all([
+      api("/api/line/inbox?status=pending"),
+      api("/api/line/inbox?status=all"),
+    ]);
+    if (sequence !== state.lineSequence) return;
+    $("lineRelayStatus").textContent = relayStatusText(pending.relay_status || {});
+    renderLineInboxButton(pending.pending_count ?? 0, pending.relay_status || {});
+    const events = pending.events || [];
+    $("linePendingList").innerHTML = events.length
+      ? events.map((e) => renderLineEvent(e, true)).join("")
+      : `<p class="muted">目前沒有待處理的 LINE 訊息。</p>`;
+    const history = (all.events || []).filter((e) => e.status !== "pending").slice(0, 30);
+    $("lineHistoryList").innerHTML = history.length
+      ? history.map((e) => renderLineEvent(e, false)).join("")
+      : `<p class="muted">尚無紀錄。</p>`;
+    renderLineGroups(pending.groups || []);
+  }
+
+  function resetIntakeForm() {
+    $("createOrderForm").reset();
+    $("intakeRawText").value = "";
+    $("intakeExcelFile").value = "";
+    $("intakeImageFile").value = "";
+    $("fShipDate").value = taipeiToday();
+    $("fSource").value = "manual";
+    $("fAttachmentId").value = "";
+    $("fLineEventId").value = "";
+    $("parseBanner").classList.add("hidden");
+    $("intakeGuardrailsPreview").classList.add("hidden");
+    state.draftItems = [];
+    renderDraftItems();
+  }
+
+  async function convertLineEvent(eventId) {
+    const res = await api(`/api/line/events/${encodeURIComponent(eventId)}/draft`, { method: "POST" });
+    resetIntakeForm();
+    applyParsedDraft(res);
+    $("fLineEventId").value = res.line_event_id || eventId;
+    $("parseBanner").textContent = `已從 LINE 收件匣帶入草稿（${res.ai_note || "請核對欄位"}）。建單後這則訊息會自動標記為已轉單。`;
+    $("lineInboxModal").classList.add("hidden");
+    $("intakeModal").classList.remove("hidden");
+  }
+
+  async function handleLineAction(button) {
+    const action = button.dataset.lineAction;
+    const eventId = button.dataset.eventId;
+    if (action === "convert") return convertLineEvent(eventId);
+    if (action === "ignore") {
+      await sendJson(`/api/line/events/${encodeURIComponent(eventId)}/ignore`, {});
+      toast("已忽略這則訊息（仍保留在最近紀錄）");
+    } else if (action === "save-group") {
+      const idx = Number(button.dataset.idx);
+      const group = (state.lineGroups || [])[idx];
+      if (!group) return undefined;
+      const body = { name: $(`lineGroupName-${idx}`).value, role: $(`lineGroupRole-${idx}`).value };
+      await sendJson(`/api/line/groups/${encodeURIComponent(group.group_id)}`, body, "PATCH");
+      $(`lineGroupName-${idx}`).defaultValue = body.name;
+      Array.from($(`lineGroupRole-${idx}`).options).forEach((o) => { o.defaultSelected = o.value === body.role; });
+      toast(`已儲存群組設定：${lineRoleLabels[body.role]}`);
+    } else if (action === "simulate") {
+      const res = await sendJson("/api/line/simulate", { scenario: button.dataset.lineSim });
+      $("lineDemoResult").textContent = res.message;
+      $("lineDemoResult").classList.remove("hidden");
+      toast(res.message);
+    }
+    await Promise.all([loadLineInbox(), loadBoard()]);
+    return undefined;
+  }
+
   // ---------------------------------------------------------------- Event Wiring
   let rosterFleet = "大車";
   async function loadRoster() {
@@ -1049,27 +1222,39 @@
     });
 
     $("btnNewOrder").addEventListener("click", () => {
-      $("createOrderForm").reset();
-      $("intakeRawText").value = "";
-      $("intakeExcelFile").value = "";
-      $("intakeImageFile").value = "";
-      $("fShipDate").value = taipeiToday();
-      $("fSource").value = "manual";
-      $("fAttachmentId").value = "";
-      $("parseBanner").classList.add("hidden");
-      $("intakeGuardrailsPreview").classList.add("hidden");
-      state.draftItems = [];
-      renderDraftItems();
+      resetIntakeForm();
       $("intakeModal").classList.remove("hidden");
     });
 
+    // 分頁只切換同一個視窗內的頁籤（新增派單與 LINE 收件匣各自獨立）。
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
+        const scope = btn.closest(".modal") || document;
+        scope.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        scope.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
         btn.classList.add("active");
         $(btn.dataset.tab).classList.remove("hidden");
       });
+    });
+
+    onBusy($("btnOpenLineInbox"), "click", async () => {
+      $("lineInboxModal").classList.remove("hidden");
+      await loadLineInbox();
+    });
+    $("lineInboxModal").addEventListener("click", async (ev) => {
+      const button = ev.target.closest("[data-line-action]");
+      if (!button || button.dataset.busy) return;
+      const label = button.textContent;
+      button.dataset.busy = "true";
+      button.disabled = true;
+      button.textContent = "處理中…";
+      try { await handleLineAction(button); }
+      catch (e) { toast(e.message, true); }
+      finally {
+        delete button.dataset.busy;
+        button.disabled = false;
+        button.textContent = label;
+      }
     });
 
     $("btnFillSampleText").addEventListener("click", () => {
@@ -1148,6 +1333,7 @@
           source: $("fSource").value || "manual",
           source_text: $("intakeRawText").value || "",
           attachment_id: $("fAttachmentId").value ? Number($("fAttachmentId").value) : null,
+          line_event_id: $("fLineEventId").value || null,
           items: state.draftItems.filter(
             (x) => x.name || x.pallet_text || x.weight_kg !== null || x.quantity !== null
           ),
@@ -1159,6 +1345,7 @@
           body: JSON.stringify(payload),
         });
         $("intakeModal").classList.add("hidden");
+        $("fLineEventId").value = "";
         $("copyLineTitle").textContent = `已取號 ${created.order_no} v${created.version}（請複製貼回 LINE）`;
         $("copyLinePre").textContent = created.line_text;
         $("copyLineModal").classList.remove("hidden");

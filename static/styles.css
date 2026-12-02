@@ -350,3 +350,28 @@ body {
 .cargo-photo img { display: block; max-width: 100%; max-height: 420px; object-fit: contain; margin: 12px auto; }
 .sync-notice { width: 100%; text-align: left; cursor: pointer; border: 1px solid #d97706; margin-bottom: 12px; }
 .btn:disabled { opacity: .65; cursor: wait; }
+
+/* LINE 收件匣與回覆提示 */
+.count-badge {
+  display: inline-block; min-width: 20px; padding: 1px 6px; margin-left: 4px;
+  border-radius: 999px; background: #dc2626; color: #fff; font-size: 12px; font-weight: 700; text-align: center;
+}
+.badge-line { background: #dcfce7; color: #15803d; border: 1px solid #86efac; }
+.line-event {
+  border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;
+  background: var(--surface);
+}
+.line-event-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.line-event-text, .line-reply-text { white-space: pre-wrap; word-break: break-word; font-size: 13px; margin-top: 6px; line-height: 1.6; }
+.line-event-note { margin-top: 4px; font-size: 12px; }
+.line-event-actions { display: flex; gap: 8px; align-items: center; justify-content: flex-end; margin-top: 8px; flex-wrap: wrap; }
+.line-thumb { display: block; max-width: 220px; max-height: 160px; object-fit: contain; margin-top: 8px; border-radius: 6px; border: 1px solid var(--border-soft); }
+.line-history { margin-top: 12px; }
+.line-history summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+.line-groups-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+.line-groups-table th, .line-groups-table td { padding: 6px; border-bottom: 1px solid var(--border-soft); text-align: left; }
+.line-groups-table .input { width: 100%; }
+.line-demo-actions { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; margin: 10px 0; }
+.line-reply-unread { border: 2px solid #22c55e; background: #f0fdf4; }
+.line-reply-item { padding: 6px 0; border-bottom: 1px dashed var(--border-soft); }
+.line-reply-item:last-child { border-bottom: none; }
