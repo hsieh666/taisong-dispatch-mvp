@@ -296,3 +296,16 @@ def test_red_cancel_ack_records_release_but_never_dispatches_standby(client):
     assigned = client.patch(f"/api/trips/{trip_id}", json={"driver": "測試乙司機", "version": ready["version"]}).json()["trips"][0]
     assert assigned["driver"] == "測試乙司機" and assigned["status"] == "dispatched"
     assert assigned["standby_driver"] == ""
+
+
+def test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly(client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("LINE_BENCH_ASSETS", str(tmp_path / "missing_assets"))
+    assert ai_draft.bonsai_assets_available() is False
+
+    r_start = client.post("/api/ai/start")
+    assert r_start.status_code == 400
+    assert "未安裝本機 AI 模型檔" in r_start.json()["detail"]
+
+    r_stop = client.post("/api/ai/stop")
+    assert r_stop.status_code == 200
+    assert r_stop.json()["stopped"] is False

@@ -173,14 +173,34 @@
     $("kpiHandoff").textContent = s.pending_handoff_count ?? 0;
 
     const pill = $("aiStatusPill");
+    const aiBtn = $("btnToggleAi");
+    state.bonsai = h.bonsai || {};
     if (h.bonsai?.online) {
       pill.className = "pill pill-online";
-      pill.textContent = "🟢 草稿辨識可用";
-      pill.title = "可協助整理草稿，仍須人工核對";
+      pill.textContent = "🟢 本機 AI 在線";
+      pill.title = "可協助讀圖與整理草稿，仍須人工核對";
+      if (aiBtn) {
+        if (h.bonsai.managed) {
+          aiBtn.classList.remove("hidden");
+          aiBtn.textContent = "⏹ 關閉本機 AI";
+          aiBtn.title = "關閉本機 AI 並釋放顯卡記憶體";
+        } else {
+          aiBtn.classList.add("hidden");
+        }
+      }
     } else {
       pill.className = "pill pill-muted";
-      pill.textContent = "⚪ 草稿辨識離線（可手動登錄）";
+      pill.textContent = "⚪ 本機 AI 離線（可手動登錄）";
       pill.title = "文字與 Excel 讀取、自動核對照常使用";
+      if (aiBtn) {
+        if (h.bonsai?.can_start) {
+          aiBtn.classList.remove("hidden");
+          aiBtn.textContent = "⚡ 啟動本機 AI";
+          aiBtn.title = "一鍵啟動本機顯卡 AI 讀圖輔助（約 8 秒）";
+        } else {
+          aiBtn.classList.add("hidden");
+        }
+      }
     }
   }
 
@@ -1166,6 +1186,24 @@
 
     $("btnOpenSnapshots").addEventListener("click", openSnapshotsModal);
     $("btnOpenPushLogs").addEventListener("click", openPushLogsModal);
+
+    $("btnToggleAi")?.addEventListener("click", async () => {
+      const btn = $("btnToggleAi");
+      const isOnline = Boolean(state.bonsai?.online);
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = isOnline ? "⏳ 關閉本機 AI 中…" : "⏳ 啟動本機 AI 中（約 8 秒）…";
+      try {
+        const res = await api(isOnline ? "/api/ai/stop" : "/api/ai/start", { method: "POST" });
+        toast(res.message || (isOnline ? "已關閉本機 AI" : "本機 AI 已啟動！"));
+        await loadBoard();
+      } catch (e) {
+        toast(e.message, true);
+        btn.textContent = origText;
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     onBusy($("btnResetDemo"), "click", async () => {
       if (!window.confirm("確定要重設為 5 筆虛構示範情境嗎？（會先自動備份目前訂單資料）")) return;

@@ -30,7 +30,10 @@ async def lifespan(_: FastAPI):
     db.init_db()
     if demo_mode_enabled():
         seed.ensure_seeded()
-    yield
+    try:
+        yield
+    finally:
+        ai_draft.stop_local_bonsai()
 
 
 app = FastAPI(
@@ -333,6 +336,16 @@ def api_handoff_confirm(trip_id: int, payload: HandoffConfirmPayload):
 
 
 # ---------------------------------------------------------------- Intake Parsers & Optional Bonsai AI
+@app.post("/api/ai/start")
+async def api_ai_start():
+    return await run_in_threadpool(ai_draft.start_local_bonsai)
+
+
+@app.post("/api/ai/stop")
+async def api_ai_stop():
+    return await run_in_threadpool(ai_draft.stop_local_bonsai)
+
+
 @app.post("/api/intake/parse-text")
 def api_parse_text(payload: ParseTextPayload):
     return ai_draft.parse_text_with_optional_ai(payload.text, use_ai=payload.use_ai)

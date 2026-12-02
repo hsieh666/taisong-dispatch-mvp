@@ -5,14 +5,26 @@ import base64
 import json
 import os
 import re
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
-from . import guardrails, parsers
+from . import db, guardrails, parsers
 
 DEFAULT_BONSAI_URL = "http://127.0.0.1:8088"
 BONSAI_MODEL_LABEL = "1-bit Bonsai 27B (本機)"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_ASSETS_DIR = Path("/home/hsieh666/line_bench")
+
+_proc_lock = threading.Lock()
+_managed_proc: subprocess.Popen[bytes] | None = None
+_managed_log: Any = None
 
 _SYSTEM_PROMPT = (
     "你是台灣物流內勤草稿擷取助手。請將提供的文字或貨單圖片整理成單一 JSON 物件，不要輸出其他說明。"
@@ -28,21 +40,44 @@ def bonsai_base_url() -> str:
     return (os.environ.get("BONSAI_API_URL") or DEFAULT_BONSAI_URL).rstrip("/")
 
 
+def _bonsai_asset_paths() -> tuple[Path, Path, Path, Path]:
+    assets = Path(os.environ.get("LINE_BENCH_ASSETS") or _DEFAULT_ASSETS_DIR)
+    script = _PROJECT_ROOT / "start_bonsai.sh"
+    binary = assets / "engines/prism/llama-prism-b12232-f702476/llama-server"
+    model = assets / "models/bonsai-27b/Bonsai-27B-Q1_0.gguf"
+    mmproj = assets / "models/bonsai-27b/Bonsai-27B-mmproj-Q8_0.gguf"
+    return script, binary, model, mmproj
+
+
+def bonsai_assets_available() -> bool:
+    return all(p.is_file() for p in _bonsai_asset_paths())
+
+
+def _is_managed_alive() -> bool:
+    return _managed_proc is not None and _managed_proc.poll() is None
+
+
 def bonsai_health(timeout: float = 1.2) -> dict[str, Any]:
     """快速探測本機 PrismML llama-server 是否在線；永不丟出未處理例外。"""
     url = bonsai_base_url()
+    managed = _is_managed_alive()
+    can_start = bonsai_assets_available()
     try:
         with httpx.Client(timeout=timeout) as client:
             resp = client.get(f"{url}/health")
             if resp.status_code == 200:
                 return {
                     "online": True,
+                    "managed": managed,
+                    "can_start": can_start,
                     "url": url,
                     "model": BONSAI_MODEL_LABEL,
                     "detail": "本機 1-bit Bonsai 27B 連線正常（僅作草稿輔助，仍須人工核對）",
                 }
             return {
                 "online": False,
+                "managed": managed,
+                "can_start": can_start,
                 "url": url,
                 "model": BONSAI_MODEL_LABEL,
                 "detail": f"本機 AI 回應 HTTP {resp.status_code}，已切換為離線規則／手動模式",
@@ -50,10 +85,99 @@ def bonsai_health(timeout: float = 1.2) -> dict[str, Any]:
     except Exception:
         return {
             "online": False,
+            "managed": managed,
+            "can_start": can_start,
             "url": url,
             "model": BONSAI_MODEL_LABEL,
             "detail": "本機 AI 未啟動（離線），系統自動切換為規則解析與手動建單，不影響作業",
         }
+
+
+def start_local_bonsai(timeout: float = 60.0) -> dict[str, Any]:
+    """由網頁一鍵啟動本機 1-bit Bonsai 27B 推論服務（純本機 127.0.0.1）。"""
+    global _managed_proc, _managed_log
+    with _proc_lock:
+        current = bonsai_health()
+        if current["online"]:
+            return {**current, "started": False, "message": "本機 AI 已在線運作中"}
+
+        if not bonsai_assets_available():
+            raise db.AppError("這台電腦未安裝本機 AI 模型檔，可繼續使用文字／Excel 規則解析與手動建單。")
+
+        script = _PROJECT_ROOT / "start_bonsai.sh"
+        parsed = urlparse(bonsai_base_url())
+        port = str(parsed.port or 8088)
+        log_path = db.db_path().parent / "bonsai_server.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if not _is_managed_alive():
+            if _managed_log is not None:
+                try:
+                    _managed_log.close()
+                except Exception:
+                    pass
+            _managed_log = log_path.open("ab")
+            env = {**os.environ, "BONSAI_PORT": port}
+            _managed_proc = subprocess.Popen(
+                ["bash", str(script)],
+                cwd=str(_PROJECT_ROOT),
+                env=env,
+                stdout=_managed_log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _managed_proc is not None and _managed_proc.poll() is not None:
+                raise db.AppError("本機 AI 啟動失敗（請確認顯卡沒有被其他程式佔用，詳見 data/bonsai_server.log）。")
+            status = bonsai_health()
+            if status["online"]:
+                return {**status, "started": True, "message": "本機 1-bit Bonsai 27B 已啟動完成！"}
+            time.sleep(0.5)
+
+        stop_local_bonsai_unlocked()
+        raise db.AppError("本機 AI 啟動逾時，已自動中止並釋放資源。")
+
+
+def stop_local_bonsai_unlocked() -> dict[str, Any]:
+    global _managed_proc, _managed_log
+    proc = _managed_proc
+    _managed_proc = None
+    stopped = False
+    if proc is not None and proc.poll() is None:
+        stopped = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+            except ProcessLookupError:
+                pass
+    if _managed_log is not None:
+        try:
+            _managed_log.close()
+        except Exception:
+            pass
+        _managed_log = None
+    status = bonsai_health()
+    return {
+        **status,
+        "stopped": stopped,
+        "message": "已關閉本機 AI 並釋放顯卡記憶體。" if stopped else "本機 AI 目前未由網頁啟動。",
+    }
+
+
+def stop_local_bonsai() -> dict[str, Any]:
+    """關閉由網頁啟動的本機 AI 並釋放顯存。"""
+    with _proc_lock:
+        return stop_local_bonsai_unlocked()
 
 
 def _extract_json_obj(raw: str) -> dict[str, Any]:
