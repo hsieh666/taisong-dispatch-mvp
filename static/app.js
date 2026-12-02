@@ -1027,8 +1027,10 @@
 
   function renderLineInboxButton(count, relay) {
     const badge = $("lineInboxCount");
-    badge.textContent = count;
-    badge.classList.toggle("hidden", !(count > 0));
+    if (badge) {
+      badge.textContent = count;
+      badge.classList.toggle("hidden", !(count > 0));
+    }
     $("btnOpenLineInbox").title = relayStatusText(relay);
   }
 
@@ -1237,9 +1239,10 @@
       });
     });
 
-    onBusy($("btnOpenLineInbox"), "click", async () => {
+    $("btnOpenLineInbox").addEventListener("click", async () => {
       $("lineInboxModal").classList.remove("hidden");
-      await loadLineInbox();
+      try { await loadLineInbox(); }
+      catch (e) { toast(e.message, true); }
     });
     $("lineInboxModal").addEventListener("click", async (ev) => {
       const button = ev.target.closest("[data-line-action]");
