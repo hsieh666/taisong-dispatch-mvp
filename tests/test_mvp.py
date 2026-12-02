@@ -466,11 +466,17 @@ def test_p1_04_cancel_ack_cannot_dispatch_on_red_order(client: TestClient):
     ).json()
     assert red["status"] == "pending_verify"
     confirm_url = f"/api/trips/{order['trips'][0]['id']}/handoff/confirm-cancel-ack"
-    _assert_conflict(client.post(confirm_url, json={}), "ORDER_NOT_VERIFIED")
-    assert _get(client, order)["trips"][0]["driver"] == "王大勇"
-
-    assert _verify(client, red, "已確認重量")["status"] == "changed_notify"
-    assert client.post(confirm_url, json={}).status_code == 200
+    released = client.post(confirm_url, json={})
+    assert released.status_code == 200
+    after = released.json()
+    trip = after["trips"][0]
+    assert (trip["previous_driver"], trip["driver"], trip["status"]) == ("王大勇", "", "pending")
+    assert trip["handoff_status"] == "released"
+    assert trip["standby_driver"] == order["trips"][0]["standby_driver"]
+    _assert_conflict(client.patch(f"/api/trips/{trip['id']}", json={"driver": trip["standby_driver"]}), "ORDER_NOT_VERIFIED")
+    verified = _verify(client, after, "已確認重量")
+    assert verified["trips"][0]["driver"] == ""
+    assert client.patch(f"/api/trips/{trip['id']}", json={"driver": trip["standby_driver"]}).status_code == 200
 
 
 # ---------------------------------------------------------------- P1 #5 樂觀鎖

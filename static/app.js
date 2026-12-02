@@ -8,10 +8,21 @@
     today: null, // 伺服器的台灣日期（/api/health）
     todayFetchedOn: null, // 取得 today 時，瀏覽器換算的台灣日期
     editBaseVersion: null, // 編輯表單內容是以哪一版為基準
+    demoMode: false,
+    editItems: [],
+    originalItems: "[]",
+    syncToken: null,
+    syncing: false,
+    boardSequence: 0,
+    drawerSequence: 0,
+    rosterSequence: 0,
   };
 
   const EDIT_INPUTS = "#editOrderForm input";
   const DRAWER_INPUTS = "#drawerContent input, #drawerContent select";
+  const tripLabels = { pending: "待派車", dispatched: "已派未確認", acked: "司機已確認", in_transit: "運送中", completed: "已完成" };
+  const sourceLabels = { manual: "手動登錄", line_text: "LINE 訊息", excel: "客戶 Excel", image: "貨物照片", image_manual: "貨物照片", bonsai_27b_draft: "文字辨識草稿", bonsai_27b_image_draft: "圖片辨識草稿" };
+  const pushLabels = { preview: "預覽未發送", sent: "已發送", failed: "發送失敗", not_configured: "尚未設定發送" };
 
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
@@ -37,7 +48,7 @@
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const err = new Error(data.detail || `HTTP ${res.status}`);
+      const err = new Error(typeof data.detail === "string" ? data.detail : "資料未能送出，請確認欄位後再試。");
       err.status = res.status;
       err.code = data.code;
       err.latest = data.latest;
@@ -54,6 +65,53 @@
     });
   }
 
+  function onBusy(element, event, handler) {
+    element?.addEventListener(event, async (ev) => {
+      if (event === "submit") ev.preventDefault();
+      if (element.dataset.busy) return;
+      const button = element.tagName === "FORM" ? element.querySelector('[type="submit"]') : element;
+      const label = button.textContent;
+      element.dataset.busy = "true";
+      button.disabled = true;
+      button.textContent = "處理中…";
+      try { await handler(ev); }
+      catch (e) { toast(e.message, true); }
+      finally {
+        delete element.dataset.busy;
+        button.disabled = false;
+        button.textContent = label;
+      }
+    });
+  }
+
+  function applyDemoVisibility() {
+    document.querySelectorAll("[data-demo-only]").forEach((el) => el.classList.toggle("hidden", !state.demoMode));
+  }
+
+  const itemsDirty = () => JSON.stringify(state.editItems) !== state.originalItems;
+  const drawerDirty = () => itemsDirty() || Object.keys(captureInputs(DRAWER_INPUTS)).length > 0
+    || !!$("drawerContent").querySelector("[data-busy]");
+
+  async function pollSync() {
+    if (state.syncing) return;
+    state.syncing = true;
+    try {
+      const res = await api("/api/sync/token");
+      if (state.syncToken !== res.token) {
+        const applied = await loadBoard();
+        if (!applied) return; // 搜尋條件剛變更，留給下一輪確認。
+        if (state.currentOrder && !$("detailDrawer").classList.contains("hidden")) {
+          if (drawerDirty()) $("drawerSyncNotice").classList.remove("hidden");
+          else await openOrder(state.currentOrder.id, { background: true });
+        }
+        state.syncToken = res.token;
+      }
+      $("syncStatus").textContent = `最後同步 ${new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(res.now))}`;
+    } catch {
+      $("syncStatus").textContent = "同步暫停，稍後自動重試";
+    } finally { state.syncing = false; }
+  }
+
   const browserTaipeiDate = () =>
     new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(new Date());
 
@@ -66,7 +124,7 @@
   async function copyText(text) {
     try {
       await navigator.clipboard.writeText(text);
-      toast("已複製標準 LINE 派單文字，可直接貼回群組！");
+      toast("已複製 LINE 文字，可直接貼回群組！");
     } catch {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -74,12 +132,13 @@
       ta.select();
       document.execCommand("copy");
       ta.remove();
-      toast("已複製標準 LINE 派單文字！");
+      toast("已複製 LINE 文字！");
     }
   }
 
   // ---------------------------------------------------------------- Refresh Board
   async function loadBoard() {
+    const sequence = ++state.boardSequence;
     const params = new URLSearchParams();
     const q = $("searchInput").value.trim();
     const fleet = $("fleetFilter").value;
@@ -93,15 +152,18 @@
       api(`/api/orders?${params.toString()}`),
     ]);
 
+    if (sequence !== state.boardSequence) return false;
     renderHealth(health);
     state.orders = listRes.orders || [];
     renderBoard(state.orders);
+    return true;
   }
 
   function renderHealth(h) {
     state.today = h.today || null;
     state.todayFetchedOn = browserTaipeiDate();
-    $("btnResetDemo").classList.toggle("hidden", h.demo_mode === false);
+    state.demoMode = h.demo_mode === true;
+    applyDemoVisibility();
 
     const s = h.stats || {};
     $("kpiTotal").textContent = s.total_active ?? 0;
@@ -113,12 +175,12 @@
     const pill = $("aiStatusPill");
     if (h.bonsai?.online) {
       pill.className = "pill pill-online";
-      pill.textContent = "🟢 Bonsai 27B 本機在線";
-      pill.title = h.bonsai.detail;
+      pill.textContent = "🟢 草稿辨識可用";
+      pill.title = "可協助整理草稿，仍須人工核對";
     } else {
       pill.className = "pill pill-muted";
-      pill.textContent = "⚪ 本機 AI 離線（手動＋規則正常）";
-      pill.title = h.bonsai?.detail || "離線自動降級";
+      pill.textContent = "⚪ 草稿辨識離線（可手動登錄）";
+      pill.title = "文字與 Excel 讀取、自動核對照常使用";
     }
   }
 
@@ -185,7 +247,7 @@
         const tag =
           t.handoff_status === "handoff_pending_cancel_ack"
             ? `🔒待${esc(t.driver)}取消`
-            : esc(t.status);
+            : esc(tripLabels[t.status] || "待確認");
         return `<div class="trip-mini"><span>${leg}・${esc(t.truck_type)}</span><span>${esc(drv)} (${tag})</span></div>`;
       })
       .join("");
@@ -225,7 +287,8 @@
   function captureInputs(selector) {
     const values = {};
     document.querySelectorAll(selector).forEach((el) => {
-      if (el.id && (el.tagName === "SELECT" || el.value !== el.defaultValue)) values[el.id] = el.value;
+      const original = el.tagName === "SELECT" ? Array.from(el.options).find((o) => o.defaultSelected)?.value ?? el.options[0]?.value : el.defaultValue;
+      if (el.id && el.value !== original) values[el.id] = el.value;
     });
     return values;
   }
@@ -233,15 +296,24 @@
   // keep：重繪後要還原哪些未送出的輸入（CSS selector）；不給就全部採用最新版。
   // baseVersion：只有確定版本是「自己剛才那一步」推進的，才可更新編輯草稿的基準版本。
   // 否則草稿沿用舊基準，儲存時會跳出衝突比對，不會默默蓋掉同事的修改。
-  async function openOrder(orderId, { keep = "", baseVersion = null } = {}) {
+  async function openOrder(orderId, { keep = "", baseVersion = null, background = false } = {}) {
+    const sequence = ++state.drawerSequence;
     const order = await api(`/api/orders/${orderId}`);
+    if (sequence !== state.drawerSequence) return;
+    if (background && ($("detailDrawer").classList.contains("hidden") || state.currentOrder?.id !== orderId)) return;
+    if (background && drawerDirty()) {
+      $("drawerSyncNotice").classList.remove("hidden");
+      return;
+    }
     const sameOrder = state.currentOrder?.id === orderId;
     const values = keep && sameOrder ? captureInputs(keep) : {};
-    const hasEditDraft = keep && sameOrder && Object.keys(captureInputs(EDIT_INPUTS)).length > 0;
+    const hasEditDraft = keep && sameOrder && (itemsDirty() || Object.keys(captureInputs(EDIT_INPUTS)).length > 0);
+    const savedItems = hasEditDraft ? state.editItems : null;
 
     state.currentOrder = order;
     state.editBaseVersion = hasEditDraft ? baseVersion ?? state.editBaseVersion : order.version;
     renderDrawer(order);
+    if (savedItems) { state.editItems = savedItems; renderEditItems(); }
     for (const [id, value] of Object.entries(values)) {
       if ($(id)) $(id).value = value;
     }
@@ -272,6 +344,8 @@
   }
 
   function renderDrawer(o) {
+    state.editItems = (o.items || []).map((i) => ({ ...i }));
+    state.originalItems = JSON.stringify(state.editItems);
     const closed = ["completed", "archived"].includes(o.status);
     $("dOrderNo").textContent = o.order_no;
     $("dVersion").textContent = `v${o.version}`;
@@ -286,7 +360,7 @@
         ? "badge-green"
         : "badge-blue");
     $("dPost1630").classList.toggle("hidden", !o.post_1630);
-    $("dSubtitle").textContent = `${o.customer}｜${o.origin} → ${o.destination}｜來源：${o.source}`;
+    $("dSubtitle").textContent = `${o.customer}｜${o.origin} → ${o.destination}｜來源：${sourceLabels[o.source] || "匯入草稿"}`;
 
     const grHtml = (o.guardrails || []).length
       ? o.guardrails
@@ -306,7 +380,7 @@
             </div>`;
           })
           .join("")
-      : `<div class="gr-item gr-resolved">✅ 全部決定性護欄檢查通過（無重量／日期／數量矛盾）</div>`;
+      : `<div class="gr-item gr-resolved">✅ 自動核對通過（重量／日期／數量無矛盾）</div>`;
 
     const verifySection =
       !closed && (o.status === "pending_verify" || o.unresolved_red_count > 0)
@@ -326,7 +400,7 @@
             return `<div class="trip-card ${locked ? "handoff-locked" : ""}">
               <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                 <strong>車次 #${t.seq}［${t.leg_type === "return" ? "跨日回程" : "去程"}］${esc(t.truck_type)}（${esc(t.fleet_type)}）</strong>
-                <span class="badge ${t.status === "completed" ? "badge-green" : "badge-blue"}">${esc(t.status)}</span>
+                <span class="badge ${t.status === "completed" ? "badge-green" : "badge-blue"}">${esc(tripLabels[t.status] || "待確認")}</span>
               </div>
               <div class="muted" style="margin-top:4px;">
                 日期：${esc(t.trip_date || "-")}｜${esc(t.origin)} → ${esc(t.destination)}｜${esc(t.load_note || "一般載運")}
@@ -334,6 +408,7 @@
               <div style="margin-top:6px;font-size:13px;">
                 目前司機：<strong>${esc(t.driver || "尚未指派")}</strong>
                 ${t.previous_driver ? `<span class="muted">（前司機：${esc(t.previous_driver)} 已取消）</span>` : ""}
+                ${t.handoff_status === "released" && t.standby_driver ? `<div class="banner">${esc(t.standby_driver)} 保持待命，核對完成後才可派車。</div>` : ""}
               </div>
               ${
                 locked
@@ -341,8 +416,8 @@
                       🔒 兩階段換車鎖定中：等待原司機「${esc(t.driver)}」確認取消，新司機「${esc(t.standby_driver)}」保持待命禁止放行！<br/>
                       <small>理由：${esc(t.handoff_reason)}</small>
                       <div class="trip-actions">
-                        <button class="btn btn-sm btn-danger" data-action="test-release" data-trip-id="${t.id}">測試直接放行新司機（預期擋下 HTTP 409）</button>
-                        <button class="btn btn-sm btn-success" data-action="confirm-cancel-ack" data-trip-id="${t.id}">登錄原司機已確認取消 ➔ 放行 ${esc(t.standby_driver)}</button>
+                        <button class="btn btn-sm btn-danger hidden" data-demo-only data-action="test-release" data-trip-id="${t.id}">測試直接放行新司機（應被擋下）</button>
+                        <button class="btn btn-sm btn-success" data-action="confirm-cancel-ack" data-trip-id="${t.id}">登錄原司機已確認取消${!o.verified || o.unresolved_red_count ? "（新司機仍待命）" : ` ➔ 放行 ${esc(t.standby_driver)}`}</button>
                       </div>
                     </div>`
                   : closed
@@ -351,7 +426,11 @@
                       ${
                         t.status !== "completed"
                           ? `<input type="date" class="input" style="width:150px;" id="tripDate-${t.id}" value="${esc(t.trip_date || "")}" />
-                             <button class="btn btn-sm btn-secondary" data-action="trip-date" data-trip-id="${t.id}">更新日期</button>`
+                             <button class="btn btn-sm btn-secondary" data-action="trip-date" data-trip-id="${t.id}">更新日期</button>
+                             <select class="input" aria-label="執行車隊" id="tripFleet-${t.id}">
+                               ${["", "大車", "小車"].map((f) => `<option value="${f}" ${t.executing_fleet === f ? "selected" : ""}>${f || "執行車隊待確認"}</option>`).join("")}
+                             </select>
+                             <button class="btn btn-sm btn-secondary" data-action="trip-fleet" data-trip-id="${t.id}">更新執行車隊</button>`
                           : ""
                       }
                       ${
@@ -407,11 +486,12 @@
     const auditsHtml = (o.audit_logs || [])
       .map(
         (a) =>
-          `<div class="audit-item"><strong>${esc(a.actor)}</strong>｜${esc(a.detail)}<br/><span class="muted">${esc(a.created_at)} (${esc(a.action)})</span></div>`
+          `<div class="audit-item"><strong>${esc(a.actor)}</strong>｜${esc(a.detail)}<br/><span class="muted">${esc(a.created_at)}</span></div>`
       )
       .join("");
 
     $("drawerContent").innerHTML = `
+      <button type="button" id="drawerSyncNotice" class="banner sync-notice hidden">同事剛更新了資料，可點此重新載入</button>
       <div class="section-card">
         <h4>
           <span>一鍵複製標準化 LINE 訊息（先取號再貼群組）</span>
@@ -429,7 +509,7 @@
       </div>
 
       <div class="section-card">
-        <h4>決定性 Python 檢核護欄結果</h4>
+        <h4>派車前自動核對</h4>
         <div class="guardrail-list">${grHtml}</div>
       </div>
 
@@ -466,12 +546,18 @@
             </select>
           </div>
           <div class="field">
+            <label>實際執行車隊</label>
+            <select id="tExecutingFleet" class="input">
+              <option value="大車">大車</option><option value="小車">小車</option><option value="">待確認</option>
+            </select>
+          </div>
+          <div class="field">
             <label>車次日期</label>
             <input type="date" id="tTripDate" class="input" value="${esc(o.ship_date || "")}" />
           </div>
           <div class="field">
             <label>司機（可先留空待派）</label>
-            <input id="tDriver" class="input" placeholder="例如：劉建宏" />
+            <input id="tDriver" class="input" placeholder="例如：甲司機" />
           </div>
           <div class="field">
             <label>載運說明</label>
@@ -483,6 +569,12 @@
         </form>
       </div>
 
+      ${o.attachment_id ? `<details class="section-card cargo-photo">
+        <summary>查看貨物照片</summary>
+        <img src="/api/attachments/${o.attachment_id}" alt="上傳的貨物照片" loading="lazy" />
+        <a class="btn btn-outline" href="/api/attachments/${o.attachment_id}?download=true" download>下載原始照片</a>
+      </details>` : ""}
+
       <div class="section-card">
         <h4>貨物明細（表頭總重：${esc(o.stated_weight ?? "-")} kg｜明細加總：${esc(o.computed_weight ?? "-")} kg）</h4>
         ${itemsSummary}
@@ -490,8 +582,8 @@
 
       <div class="section-card ${closed ? "hidden" : ""}">
         <h4>
-          <span>編輯訂單（內建樂觀鎖 v${state.editBaseVersion} 防覆蓋）</span>
-          <button class="btn btn-sm btn-outline" id="btnSimulateConflict" type="button">測試多人同時改單衝突 (409)</button>
+          <span>編輯訂單（第 ${state.editBaseVersion} 版，儲存前會確認有無他人修改）</span>
+          <button class="btn btn-sm btn-outline hidden" data-demo-only id="btnSimulateConflict" type="button">測試多人同時改單衝突</button>
         </h4>
         <form id="editOrderForm" class="form-grid">
           <div class="field"><label>客戶</label><input id="eCustomer" class="input" value="${esc(o.customer)}" /></div>
@@ -501,8 +593,14 @@
           <div class="field"><label>出車日</label><input type="date" id="eShipDate" class="input" value="${esc(o.ship_date || "")}" /></div>
           <div class="field"><label>原文日期</label><input id="eDateText" class="input" value="${esc(o.date_text)}" /></div>
           <div class="field"><label>表頭總重 (kg)</label><input type="number" step="0.1" id="eStatedWeight" class="input" value="${esc(o.stated_weight ?? "")}" /></div>
+          <div class="field"><label>總件數</label><input type="number" step="any" id="eStatedPieces" class="input" value="${esc(o.stated_pieces ?? "")}" /></div>
           <div class="field"><label>回程日</label><input type="date" id="eReturnDate" class="input" value="${esc(o.return_date || "")}" /></div>
           <div class="field field-full"><label>備註</label><input id="eNote" class="input" value="${esc(o.note)}" /></div>
+          <div class="field-full">
+            <div class="items-header"><label>貨物明細列（品名／數量／單位／重量／板箱文字）</label>
+              <button type="button" id="btnAddEditItem" class="btn btn-sm btn-secondary">＋ 新增明細列</button></div>
+            <div id="editItemsContainer" class="items-editor"></div>
+          </div>
           <div class="field-full" style="text-align:right;">
             <button type="submit" class="btn btn-primary">儲存修改（帶入版本 v${state.editBaseVersion}）</button>
           </div>
@@ -510,28 +608,51 @@
       </div>
 
       <div class="section-card">
-        <h4>完整稽核操作紀錄</h4>
+        <h4>操作紀錄</h4>
         <div class="audit-list">${auditsHtml || '<span class="muted">尚無紀錄</span>'}</div>
       </div>
     `;
 
+    renderEditItems();
+    applyDemoVisibility();
     bindDrawerEvents(o);
   }
 
+  function renderEditItems() {
+    const box = $("editItemsContainer");
+    box.innerHTML = state.editItems.map((it, idx) => `<div class="item-row">
+      ${[["name", "品名"], ["quantity", "數量"], ["unit", "單位"], ["weight_kg", "重量（公斤）"], ["pallet_text", "板箱文字"]].map(([field, label]) =>
+        `<input class="input" aria-label="${label}" placeholder="${label}" data-idx="${idx}" data-field="${field}" ${["quantity", "weight_kg"].includes(field) ? 'type="number" step="any"' : ''} value="${esc(it[field] ?? "")}" />`).join("")}
+      <button type="button" class="btn btn-sm btn-ghost" data-delete="${idx}" aria-label="刪除明細列">刪除</button>
+    </div>`).join("") || '<p class="muted">尚無貨物明細，可按「新增明細列」補上。</p>';
+    box.querySelectorAll("input").forEach((input) => input.addEventListener("input", () => {
+      state.editItems[Number(input.dataset.idx)][input.dataset.field] = input.type === "number" ? (input.value === "" ? null : Number(input.value)) : input.value;
+    }));
+    box.querySelectorAll("[data-delete]").forEach((button) => button.addEventListener("click", () => {
+      state.editItems.splice(Number(button.dataset.delete), 1);
+      renderEditItems();
+    }));
+  }
+
   function bindDrawerEvents(o) {
+    $("drawerSyncNotice").addEventListener("click", () => openOrder(o.id).catch((e) => toast(e.message, true)));
+    $("btnAddEditItem").addEventListener("click", () => {
+      state.editItems.push({ name: "", quantity: null, unit: "板", weight_kg: null, pallet_text: "", note: "" });
+      renderEditItems();
+    });
     $("btnDrawerCopyLine")?.addEventListener("click", () => copyText(o.line_text));
 
-    $("btnDrawerPushRemind")?.addEventListener("click", async () => {
+    onBusy($("btnDrawerPushRemind"), "click", async () => {
       try {
         const log = await sendJson("/api/push/remind", { order_id: o.id, dry_run: true });
-        toast(`已產生單向 LINE 推播預覽（${log.status}）並留存紀錄！`);
+        toast(`已產生 LINE 提醒預覽（${pushLabels[log.status] || "待確認"}）並留存紀錄！`);
         await openOrder(o.id, { keep: DRAWER_INPUTS });
       } catch (e) {
         toast(e.message, true);
       }
     });
 
-    $("btnMarkNotified")?.addEventListener("click", () =>
+    onBusy($("btnMarkNotified"), "click", () =>
       runOrderAction(
         o,
         () => sendJson(`/api/orders/${o.id}/notified`, { version: o.version }),
@@ -539,7 +660,7 @@
       )
     );
 
-    $("btnVerifyOrder")?.addEventListener("click", () => {
+    onBusy($("btnVerifyOrder"), "click", () => {
       const note = $("verifyNoteInput")?.value || "";
       return runOrderAction(
         o,
@@ -548,7 +669,7 @@
       );
     });
 
-    $("btnCompleteOrder")?.addEventListener("click", () =>
+    onBusy($("btnCompleteOrder"), "click", () =>
       runOrderAction(
         o,
         () => sendJson(`/api/orders/${o.id}/complete`, { version: o.version }),
@@ -556,13 +677,14 @@
       )
     );
 
-    $("addTripForm")?.addEventListener("submit", (ev) => {
+    onBusy($("addTripForm"), "submit", (ev) => {
       ev.preventDefault();
       const trip = {
         version: o.version,
         leg_type: $("tLegType").value,
         truck_type: $("tTruckType").value,
         fleet_type: $("tFleetType").value,
+        executing_fleet: $("tExecutingFleet").value,
         trip_date: $("tTripDate").value || null,
         driver: $("tDriver").value,
         load_note: $("tLoadNote").value,
@@ -570,17 +692,17 @@
       return runOrderAction(o, () => sendJson(`/api/orders/${o.id}/trips`, trip), "已新增車次！");
     });
 
-    $("editOrderForm")?.addEventListener("submit", async (ev) => {
+    onBusy($("editOrderForm"), "submit", async (ev) => {
       ev.preventDefault();
       await submitOrderEdit(o.id, state.editBaseVersion);
     });
 
-    $("btnSimulateConflict")?.addEventListener("click", async () => {
+    onBusy($("btnSimulateConflict"), "click", async () => {
       await submitOrderEdit(o.id, Math.max(0, o.version - 1));
     });
 
     $("drawerContent").querySelectorAll("[data-action]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      onBusy(btn, "click", () => {
         const act = btn.dataset.action;
         const tripId = Number(btn.dataset.tripId);
         const tripUrl = `/api/trips/${tripId}`;
@@ -611,8 +733,11 @@
             "已更新車次狀態！"
           );
         }
+        if (act === "trip-fleet") {
+          return runOrderAction(o, () => sendJson(tripUrl, { version, executing_fleet: $(`tripFleet-${tripId}`).value }, "PATCH"), "已更新執行車隊！");
+        }
         if (act === "start-handoff") {
-          const standby = window.prompt("請輸入接手待命的新司機姓名（原司機未確認取消前將鎖定禁止出車）：", "劉建宏");
+          const standby = window.prompt("請輸入接手待命的新司機姓名（原司機未確認取消前將鎖定禁止出車）：", "");
           if (!standby) return undefined;
           const body = { version, standby_driver: standby, reason: "現場臨時換車調度" };
           return runOrderAction(
@@ -639,7 +764,7 @@
           return runOrderAction(
             o,
             () => sendJson(`${tripUrl}/handoff/confirm-cancel-ack`, body),
-            "已登錄原司機取消確認 ➔ 正式解鎖放行新司機！"
+            "已登錄原司機取消確認，請查看新司機的派車狀態。"
           );
         }
         return undefined;
@@ -657,6 +782,8 @@
       return_date: $("eReturnDate").value || null,
       date_text: $("eDateText").value,
       stated_weight: $("eStatedWeight").value ? Number($("eStatedWeight").value) : null,
+      stated_pieces: $("eStatedPieces").value === "" ? null : Number($("eStatedPieces").value),
+      items: state.editItems.map((i) => ({ ...i })),
       pallet_text: $("ePalletText").value,
       note: $("eNote").value,
       actor: actor(),
@@ -689,6 +816,8 @@
       出車日: order.ship_date,
       回程日: order.return_date,
       表頭總重: order.stated_weight,
+      總件數: order.stated_pieces,
+      貨物明細: (order.items || []).map((i) => ({ 品名: i.name, 數量: i.quantity, 單位: i.unit, 重量: i.weight_kg, 板箱文字: i.pallet_text, 備註: i.note })),
       板箱: order.pallet_text,
       備註: order.note,
     });
@@ -757,7 +886,7 @@
     renderDraftItems();
 
     const banner = $("parseBanner");
-    banner.textContent = res.ai_note || "解析完成，請核對下方欄位。";
+    banner.textContent = res.ai_status === "offline" ? "已保留原始內容，請核對並補齊下方欄位。" : "已整理草稿並自動核對，請確認下方欄位。";
     banner.classList.remove("hidden");
 
     const preview = $("intakeGuardrailsPreview");
@@ -826,7 +955,7 @@
       ? logs
           .map(
             (l) => `<div class="section-card" style="margin-bottom:10px;">
-              <h4><span>${esc(l.order_no)} v${l.version}｜${esc(l.created_at)}</span><span class="badge badge-blue">${esc(l.status)}</span></h4>
+              <h4><span>${esc(l.order_no)} v${l.version}｜${esc(l.created_at)}</span><span class="badge badge-blue">${esc(pushLabels[l.status] || "待確認")}</span></h4>
               <p class="muted">${esc(l.detail)}</p>
               <pre class="line-preview">${esc(l.message)}</pre>
             </div>`
@@ -837,7 +966,43 @@
   }
 
   // ---------------------------------------------------------------- Event Wiring
+  let rosterFleet = "大車";
+  async function loadRoster() {
+    const sequence = ++state.rosterSequence;
+    $("btnCopyRoster").disabled = true;
+    $("rosterText").value = "";
+    $("rosterCounts").textContent = "正在整理總表…";
+    try {
+      const res = await api(`/api/rosters/preview?${new URLSearchParams({ ship_date: $("rosterDate").value, fleet: rosterFleet })}`);
+      if (sequence !== state.rosterSequence) return;
+      const c = res.counts;
+      $("rosterCounts").textContent = `本隊 ${c.execution_trips} 趟／${c.drivers} 位司機・他隊支援 ${c.support_references} 趟・待處理 ${c.pending} 筆・跨日回程 ${c.future_returns} 趟`;
+      $("rosterText").value = res.roster_text;
+      $("btnCopyRoster").disabled = false;
+    } catch (e) {
+      if (sequence === state.rosterSequence) $("rosterCounts").textContent = e.message;
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
+    onBusy($("btnOpenRoster"), "click", async () => {
+      $("rosterDate").value = taipeiToday();
+      $("rosterModal").classList.remove("hidden");
+      await loadRoster();
+    });
+    $("rosterDate").addEventListener("change", loadRoster);
+    document.querySelectorAll("[data-roster-fleet]").forEach((button) => button.addEventListener("click", () => {
+      rosterFleet = button.dataset.rosterFleet;
+      document.querySelectorAll("[data-roster-fleet]").forEach((b) => {
+        const active = b.dataset.rosterFleet === rosterFleet;
+        b.classList.toggle("btn-primary", active);
+        b.classList.toggle("btn-outline", !active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      loadRoster();
+    }));
+    onBusy($("btnRefreshRoster"), "click", loadRoster);
+    onBusy($("btnCopyRoster"), "click", () => copyText($("rosterText").value));
     $("boardGrid").addEventListener("click", (e) => {
       const card = e.target.closest("[data-order-id]");
       if (card) openOrder(Number(card.dataset.orderId));
@@ -852,9 +1017,15 @@
     });
     $("btnCloseDrawer").addEventListener("click", () => $("detailDrawer").classList.add("hidden"));
 
+    let searchTimer;
+    const scheduleBoard = () => {
+      ++state.boardSequence;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadBoard().catch((e) => toast(e.message, true)), 300);
+    };
     ["searchInput", "fleetFilter", "filterPost1630", "filterReturn"].forEach((id) => {
-      $(id).addEventListener("input", loadBoard);
-      $(id).addEventListener("change", loadBoard);
+      $(id).addEventListener("input", scheduleBoard);
+      $(id).addEventListener("change", scheduleBoard);
     });
 
     $("btnNewOrder").addEventListener("click", () => {
@@ -892,7 +1063,7 @@
         "備註：請注意 12/04 星期與總重加總是否正確";
     });
 
-    $("btnParseText").addEventListener("click", async () => {
+    onBusy($("btnParseText"), "click", async () => {
       const text = $("intakeRawText").value.trim();
       if (!text) return toast("請先貼上文字", true);
       try {
@@ -907,7 +1078,7 @@
       }
     });
 
-    $("btnParseExcel").addEventListener("click", async () => {
+    onBusy($("btnParseExcel"), "click", async () => {
       const f = $("intakeExcelFile").files[0];
       if (!f) return toast("請先選擇 .xlsx 檔案", true);
       const fd = new FormData();
@@ -920,7 +1091,7 @@
       }
     });
 
-    $("btnParseImage").addEventListener("click", async () => {
+    onBusy($("btnParseImage"), "click", async () => {
       const f = $("intakeImageFile").files[0];
       if (!f) return toast("請先選擇圖片檔案", true);
       const fd = new FormData();
@@ -939,7 +1110,7 @@
       renderDraftItems();
     });
 
-    $("createOrderForm").addEventListener("submit", async (ev) => {
+    onBusy($("createOrderForm"), "submit", async (ev) => {
       ev.preventDefault();
       try {
         const payload = {
@@ -979,7 +1150,7 @@
 
     $("btnCopyLineNow").addEventListener("click", () => copyText($("copyLinePre").textContent));
 
-    $("btnCapture1630").addEventListener("click", async () => {
+    onBusy($("btnCapture1630"), "click", async () => {
       try {
         await api("/api/snapshots/1630", {
           method: "POST",
@@ -996,8 +1167,8 @@
     $("btnOpenSnapshots").addEventListener("click", openSnapshotsModal);
     $("btnOpenPushLogs").addEventListener("click", openPushLogsModal);
 
-    $("btnResetDemo").addEventListener("click", async () => {
-      if (!window.confirm("確定要重設為 5 筆虛構示範情境嗎？（會先自動備份目前 SQLite 資料庫）")) return;
+    onBusy($("btnResetDemo"), "click", async () => {
+      if (!window.confirm("確定要重設為 5 筆虛構示範情境嗎？（會先自動備份目前訂單資料）")) return;
       try {
         await api("/api/demo/reset", { method: "POST" });
         $("detailDrawer").classList.add("hidden");
@@ -1034,6 +1205,7 @@
       await refreshAfterAction(orderId);
     });
 
-    loadBoard().catch((e) => toast(`載入失敗：${e.message}`, true));
+    pollSync();
+    setInterval(pollSync, 8000);
   });
 })();

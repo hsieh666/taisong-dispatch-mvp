@@ -12,17 +12,18 @@
       <div class="brand-badge">台崧</div>
       <div>
         <h1>桃園台崧物流｜內網派車看板</h1>
-        <p class="subtitle">先登錄取號、再貼回 LINE｜免公開網址・本機護欄防漏單</p>
+        <p class="subtitle">先登錄取號、再貼回 LINE｜自動核對，減少漏單</p>
       </div>
     </div>
 
     <div class="topbar-actions">
-      <div id="aiStatusPill" class="pill pill-muted" title="本機 1-bit Bonsai 27B 連線狀態">AI 狀態檢查中…</div>
+      <div id="aiStatusPill" class="pill pill-muted" title="草稿辨識連線狀態">草稿辨識檢查中…</div>
+      <button class="btn btn-secondary" id="btnOpenRoster">📋 產生大車／小車總表</button>
       <button class="btn btn-secondary" id="btnOpenSnapshots">16:30 快照 / 異動</button>
       <button class="btn btn-secondary" id="btnOpenPushLogs">LINE 推播紀錄</button>
       <a class="btn btn-outline" href="/api/export/csv" download>匯出 CSV</a>
       <a class="btn btn-outline" href="/api/export/xlsx" download>匯出 Excel</a>
-      <button class="btn btn-ghost" id="btnResetDemo" title="還原 5 筆虛構示範情境">重設示範</button>
+      <button class="btn btn-ghost hidden" data-demo-only id="btnResetDemo" title="還原 5 筆虛構示範情境">重設示範</button>
       <button class="btn btn-primary" id="btnNewOrder">＋ 新增派單取號</button>
     </div>
   </header>
@@ -72,9 +73,10 @@
         </label>
       </div>
       <div class="toolbar-right">
+        <span id="syncStatus" class="muted" role="status">正在同步…</span>
         <span class="actor-box">
           目前操作員：
-          <input type="text" id="actorInput" class="input actor-input" value="小美(內勤)" />
+          <input type="text" id="actorInput" class="input actor-input" value="內勤調度員" />
         </span>
         <button class="btn btn-amber" id="btnCapture1630">拍攝 16:30 收單快照</button>
       </div>
@@ -86,7 +88,7 @@
         <div class="col-header">
           <div>
             <h2>1. 待核對</h2>
-            <span class="col-desc">AI 草稿／紅燈攔截，核對後才可派車</span>
+            <span class="col-desc">草稿待確認／紅燈提醒，核對後才可派車</span>
           </div>
           <span class="col-count" id="count-pending_verify">0</span>
         </div>
@@ -157,28 +159,28 @@
             <div class="parse-actions">
               <label class="checkbox-inline">
                 <input type="checkbox" id="intakeUseAi" checked />
-                <span>優先呼叫本機 1-bit Bonsai 27B（離線自動切規則解析）</span>
+                <span>使用草稿辨識輔助（離線仍可讀取文字）</span>
               </label>
-              <button class="btn btn-secondary" id="btnFillSampleText" type="button">填入測試矛盾文字</button>
-              <button class="btn btn-primary" id="btnParseText" type="button">解析成草稿＋護欄檢查</button>
+              <button class="btn btn-secondary hidden" data-demo-only id="btnFillSampleText" type="button">填入測試矛盾文字</button>
+              <button class="btn btn-primary" id="btnParseText" type="button">整理草稿並自動核對</button>
             </div>
           </div>
         </div>
 
         <div class="tab-panel hidden" id="tabExcel">
           <div class="upload-box">
-            <p>支援直接上傳客戶派車 `.xlsx`，系統會以 Python 逐筆加總重量與件數，立即抓出表頭總重錯誤。</p>
+            <p>上傳客戶 Excel 派車單，系統會逐筆加總重量與件數，自動核對表頭總量。</p>
             <div class="upload-controls">
               <input type="file" id="intakeExcelFile" accept=".xlsx" />
               <button class="btn btn-primary" id="btnParseExcel" type="button">解析 Excel 並檢核</button>
-              <a class="btn btn-outline" href="/api/demo/sample-xlsx" download>下載虛構範例 Excel（含加總矛盾）</a>
+              <a class="btn btn-outline hidden" data-demo-only href="/api/demo/sample-xlsx" download>下載虛構範例 Excel（含加總矛盾）</a>
             </div>
           </div>
         </div>
 
         <div class="tab-panel hidden" id="tabImage">
           <div class="upload-box">
-            <p>上傳貨單或表格截圖：本機 1-bit Bonsai 27B 在線時自動讀表填草稿；若本機 AI 離線則安全保存原圖並直接手動建單。</p>
+            <p>上傳貨單或表格照片，辨識後填入草稿；辨識暫時無法使用時，會保存原圖供手動建單。</p>
             <div class="upload-controls">
               <input type="file" id="intakeImageFile" accept="image/*" />
               <button class="btn btn-primary" id="btnParseImage" type="button">讀取圖片草稿</button>
@@ -299,7 +301,7 @@
   <div class="modal-backdrop hidden" id="conflictModal">
     <div class="modal modal-lg">
       <div class="modal-header modal-header-danger">
-        <h3>⚠️ 版本衝突（HTTP 409）— 已保留您的輸入，絕不默默覆蓋</h3>
+        <h3>⚠️ 同事已先修改這張單，您的輸入已保留</h3>
         <button class="icon-btn" data-close="conflictModal">✕</button>
       </div>
       <div class="modal-body">
@@ -337,10 +339,32 @@
   <div class="modal-backdrop hidden" id="pushModal">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3>單向 LINE Push 提醒紀錄（免公開 Webhook）</h3>
+        <h3>LINE 提醒發送紀錄</h3>
         <button class="icon-btn" data-close="pushModal">✕</button>
       </div>
       <div class="modal-body" id="pushModalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="rosterModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="rosterTitle">
+      <div class="modal-header">
+        <h3 id="rosterTitle">大車／小車 LINE 總表</h3>
+        <button class="icon-btn" data-close="rosterModal" aria-label="關閉總表">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="roster-controls">
+          <label>出車日期 <input type="date" id="rosterDate" class="input" /></label>
+          <div class="roster-fleets" role="group" aria-label="選擇車隊">
+            <button class="btn btn-primary" data-roster-fleet="大車" aria-pressed="true">大車 (17:12)</button>
+            <button class="btn btn-outline" data-roster-fleet="小車" aria-pressed="false">小車 (17:30)</button>
+          </div>
+          <button class="btn btn-secondary" id="btnRefreshRoster">更新總表</button>
+        </div>
+        <p id="rosterCounts" class="banner" role="status"></p>
+        <textarea id="rosterText" class="input roster-text" readonly aria-label="可複製的 LINE 總表"></textarea>
+        <div class="modal-footer"><button id="btnCopyRoster" class="btn btn-primary" disabled>一鍵複製總表貼 LINE</button></div>
+      </div>
     </div>
   </div>
 

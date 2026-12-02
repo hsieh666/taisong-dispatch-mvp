@@ -4,12 +4,15 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from datetime import date
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import ai_draft, clock, db, parsers, seed, service
 
@@ -25,14 +28,15 @@ def demo_mode_enabled() -> bool:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
-    seed.ensure_seeded()
+    if demo_mode_enabled():
+        seed.ensure_seeded()
     yield
 
 
 app = FastAPI(
-    title="桃園台崧物流｜內網派車看板 MVP",
-    description="先登錄取號、再貼回 LINE；內建決定性檢核護欄、兩階段換車交接與本機 Bonsai 27B 草稿輔助。",
-    version="1.0.0",
+    title="桃園台崧物流｜內網派車看板",
+    description="先登錄取號、再貼回 LINE；派車前自動核對、換車確認與草稿輔助。",
+    version="1.5.0",
     lifespan=lifespan,
 )
 
@@ -118,6 +122,7 @@ class TripCreatePayload(BaseModel):
     leg_type: str = "outbound"
     truck_type: str = "26T 大車"
     fleet_type: str = "大車"
+    executing_fleet: Literal["", "大車", "小車"] | None = None
     trip_date: str | None = None
     origin: str = ""
     destination: str = ""
@@ -131,6 +136,7 @@ class TripUpdatePayload(BaseModel):
     version: int | None = None
     truck_type: str | None = None
     fleet_type: str | None = None
+    executing_fleet: Literal["", "大車", "小車"] | None = None
     trip_date: str | None = None
     origin: str | None = None
     destination: str | None = None
@@ -176,6 +182,27 @@ class VersionedActorPayload(ActorPayload):
 
 
 # ---------------------------------------------------------------- Health & Board
+@app.get("/api/sync/token")
+def api_sync_token():
+    return service.sync_token()
+
+
+@app.get("/api/rosters/preview")
+def api_roster_preview(ship_date: date, fleet: Literal["大車", "小車"]):
+    return service.roster_preview(ship_date.isoformat(), fleet)
+
+
+@app.get("/api/attachments/{attachment_id}")
+def api_attachment(attachment_id: int, download: bool = False):
+    row = service.get_attachment(attachment_id)
+    disposition = "attachment" if download else "inline"
+    return Response(content=row["data"], media_type=row["mime"], headers={
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(row['filename'], safe='')}",
+        "Content-Security-Policy": "sandbox",
+    })
+
+
 @app.get("/api/health")
 def health():
     orders = service.list_orders(include_archived=False)
@@ -317,12 +344,12 @@ async def api_parse_excel(file: UploadFile = File(...)):
     if not raw:
         raise db.AppError("上傳的 Excel 檔案為空")
     try:
-        draft = parsers.parse_excel_bytes(raw, filename=file.filename or "upload.xlsx")
+        draft = await run_in_threadpool(parsers.parse_excel_bytes, raw, filename=file.filename or "upload.xlsx")
     except Exception as exc:
         raise db.AppError(f"無法解析 Excel 檔案（請確認為 .xlsx 格式）：{exc}")
     return {
         "ai_status": "deterministic_excel",
-        "ai_note": "已由決定性 Python 解析客戶 Excel 並完成明細加總與護欄檢查",
+        "ai_note": "已讀取客戶 Excel，完成明細加總與派車前自動核對",
         "draft": draft,
     }
 
@@ -333,14 +360,8 @@ async def api_parse_image(file: UploadFile = File(...), use_ai: bool = Form(defa
     if not raw:
         raise db.AppError("上傳的圖片為空")
     mime = file.content_type or "image/png"
-    with db.transaction() as conn:
-        att_id = db.insert(conn, "attachments", {
-            "filename": file.filename or "cargo.png",
-            "mime": mime,
-            "data": raw,
-            "created_at": clock.now_iso(),
-        })
-    result = ai_draft.parse_image_with_optional_ai(
+    att_id = await run_in_threadpool(service.save_attachment, file.filename or "cargo.png", mime, raw)
+    result = await run_in_threadpool(ai_draft.parse_image_with_optional_ai,
         raw, filename=file.filename or "cargo.png", mime=mime, use_ai=use_ai
     )
     result["draft"]["attachment_id"] = att_id
@@ -395,6 +416,8 @@ def api_export_xlsx():
 
 @app.get("/api/demo/sample-xlsx")
 def api_demo_sample_xlsx():
+    if not demo_mode_enabled():
+        raise db.ForbiddenError("正式使用時不提供示範資料。", code="DEMO_MODE_DISABLED")
     data = parsers.build_sample_xlsx_bytes()
     return Response(
         content=data,
@@ -406,7 +429,7 @@ def api_demo_sample_xlsx():
 @app.post("/api/demo/reset")
 def api_demo_reset():
     if not demo_mode_enabled():
-        raise db.ForbiddenError("正式模式已停用重設示範資料（TAISONG_DEMO_MODE=0）。", code="DEMO_MODE_DISABLED")
+        raise db.ForbiddenError("正式使用時無法重設示範資料。", code="DEMO_MODE_DISABLED")
     return seed.seed_demo_data(backup_first=True)
 
 

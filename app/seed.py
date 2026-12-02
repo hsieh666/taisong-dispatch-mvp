@@ -1,11 +1,15 @@
 """內建 5 筆 100% 虛構匿名示範情境（專供蕭老闆現場體驗核心防漏機制）。"""
 from __future__ import annotations
 
+import os
+
 from . import clock, db, service
 
 
 def ensure_seeded() -> bool:
     """若資料庫尚未有任何訂單，自動載入 5 筆虛構示範情境。"""
+    if os.environ.get("TAISONG_DEMO_MODE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
     with db.reading() as conn:
         row = db.one(conn, "SELECT COUNT(*) AS cnt FROM orders")
         if row and int(row["cnt"]) > 0:

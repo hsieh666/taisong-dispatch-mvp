@@ -26,9 +26,122 @@ CLOSED_STATUSES = ("completed", "archived")
 TRIP_STATUS_ORDER = ("pending", "dispatched", "acked", "in_transit", "completed")
 # 司機手上已有派車指示、但尚未跑完的車次：內容一改就必須重新通知。
 LIVE_TRIP_STATUSES = ("dispatched", "acked", "in_transit")
+FLEETS = ("大車", "小車")
 
 
 # ---------------------------------------------------------------- 讀取與組裝
+def sync_token() -> dict[str, str]:
+    with db.reading() as conn:
+        row = conn.execute("""SELECT
+            (SELECT COALESCE(MAX(id), 0) FROM audit_logs) AS audit_id,
+            (SELECT COALESCE(MAX(updated_at), '') FROM orders) AS order_updated""").fetchone()
+    return {"token": f"{row['audit_id']}:{row['order_updated']}", "now": clock.now_iso()}
+
+
+def get_attachment(attachment_id: int) -> dict[str, Any]:
+    with db.reading() as conn:
+        row = db.one(conn, "SELECT * FROM attachments WHERE id = ?", (attachment_id,))
+    if not row:
+        raise db.NotFoundError("找不到這張貨物照片")
+    return row
+
+
+def save_attachment(filename: str, mime: str, data: bytes) -> int:
+    with db.transaction() as conn:
+        return db.insert(conn, "attachments", {
+            "filename": filename, "mime": mime, "data": data, "created_at": clock.now_iso(),
+        })
+
+
+def roster_preview(ship_date: str, fleet: str) -> dict[str, Any]:
+    """每趟只計入實際執行車隊；未核對、換車中與未派車另列待辦。"""
+    if not tu.parse_iso_date(ship_date) or fleet not in FLEETS:
+        raise db.AppError("請選擇有效出車日與大車或小車車隊。")
+    with db.reading() as conn:
+        rows = db.rows(conn, """SELECT * FROM orders o WHERE status != 'archived'
+            AND (ship_date = ? OR EXISTS (
+                SELECT 1 FROM trips t WHERE t.order_id = o.id AND t.trip_date = ?))
+            ORDER BY order_no, id""", (ship_date, ship_date))
+        orders = [_hydrate_order(conn, row) for row in rows]
+
+    execution, references, pending, returns = [], [], [], []
+    for order in orders:
+        related = False
+        day_trips = [t for t in order["trips"] if t["trip_date"] == ship_date
+                     or (not t["trip_date"] and order["ship_date"] == ship_date)]
+        if not day_trips and not order["trips"] and order["fleet_type"] in (fleet, "未指定", "跨隊支援", ""):
+            day_trips = [None]
+        for trip in day_trips:
+            t = trip or {}
+            requested = order["fleet_type"] if order["fleet_type"] in FLEETS else t.get("fleet_type", "未指定")
+            executing = t.get("executing_fleet", "")
+            if fleet not in (requested, executing) and requested in FLEETS:
+                continue
+            if fleet not in (requested, executing) and executing in FLEETS:
+                continue
+            related = True
+            reasons = []
+            if not order["verified"] or order["status"] == "pending_verify" or order["unresolved_red_count"]:
+                reasons.append("待核對")
+                reasons.extend(g["title"] for g in guardrails.unresolved_reds(order["guardrails"]))
+            if t.get("handoff_status") == "handoff_pending_cancel_ack":
+                reasons.append("換車待原司機確認取消")
+            if not trip or t.get("status") == "pending" or not t.get("driver"):
+                reasons.append("待派車")
+            if executing not in FLEETS:
+                reasons.append("執行車隊待確認")
+            if trip and not t.get("trip_date"):
+                reasons.append("車次日期待確認")
+            row = {
+                "order_id": order["id"], "order_no": order["order_no"], "version": order["version"],
+                "trip_id": t.get("id"), "seq": t.get("seq"), "driver": t.get("driver", ""),
+                "trip_date": t.get("trip_date"), "leg_type": t.get("leg_type", "outbound"),
+                "origin": t.get("origin") or order["origin"],
+                "destination": t.get("destination") or order["destination"],
+                "load_note": t.get("load_note", ""), "order_weight": line_format._weight_text(order),
+                "cargo": order["pallet_text"] or (f"{tu.fmt_number(order['stated_pieces'])}件" if order["stated_pieces"] is not None else ""),
+                "truck_type": t.get("truck_type") or "車型待定", "status": t.get("status", "pending"),
+                "status_label": line_format.TRIP_STATUS_LABELS.get(t.get("status"), "待派車"),
+                "requested_fleet": requested, "executing_fleet": executing,
+                "support_other_fleet": requested in FLEETS and requested != executing,
+                "reasons": reasons,
+            }
+            if reasons:
+                pending.append(row)
+            elif executing == fleet:
+                execution.append(row)
+            else:
+                row["reference_label"] = f"由{executing}執行，勿重複派車"
+                references.append(row)
+        if related:
+            future = [t for t in order["trips"] if t["leg_type"] == "return"
+                      and tu.parse_iso_date(t["trip_date"]) and t["trip_date"] > ship_date]
+            for t in future:
+                returns.append({"order_no": order["order_no"], "version": order["version"],
+                                "trip_id": t["id"], "trip_date": t["trip_date"],
+                                "origin": t["origin"], "destination": t["destination"],
+                                "executing_fleet": t["executing_fleet"],
+                                "status_label": line_format.TRIP_STATUS_LABELS[t["status"]]})
+            if not future and tu.parse_iso_date(order["return_date"]) and order["return_date"] > ship_date:
+                returns.append({"order_no": order["order_no"], "version": order["version"],
+                                "trip_id": None, "trip_date": order["return_date"],
+                                "origin": order["destination"], "destination": order["origin"],
+                                "executing_fleet": "", "status_label": "待安排回程"})
+    drivers: dict[str, dict[str, Any]] = {}
+    for row in execution:
+        group = drivers.setdefault(_driver_key(row["driver"]), {"driver": row["driver"], "trips": []})
+        group["trips"].append(row)
+    result = {
+        "ship_date": ship_date, "fleet": fleet, "roster_time": "17:12" if fleet == "大車" else "17:30",
+        "execution_groups": list(drivers.values()), "support_references": references,
+        "pending": pending, "future_returns": sorted(returns, key=lambda r: r["trip_date"]),
+        "counts": {"execution_trips": len(execution), "drivers": len(drivers),
+                   "support_references": len(references), "pending": len(pending), "future_returns": len(returns)},
+    }
+    result["roster_text"] = line_format.format_roster(result)
+    return result
+
+
 def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit: bool = False) -> dict[str, Any]:
     order = dict(row)
     items = db.rows(
@@ -689,6 +802,11 @@ def add_trip(order_id: int, data: dict[str, Any], actor: str = "內勤調度員"
         _assert_not_locked_standby(conn, order_id, driver, actor)
         default_date = row["return_date"] if leg_type == "return" else row["ship_date"]
         trip_date = _clean_date(data.get("trip_date")) or default_date
+        fleet_type = str(data.get("fleet_type") or row.get("fleet_type") or "大車").strip()
+        executing_fleet = str(data.get("executing_fleet") if data.get("executing_fleet") is not None
+                              else fleet_type if fleet_type in FLEETS else "").strip()
+        if executing_fleet not in (*FLEETS, ""):
+            raise db.AppError("執行車隊請選擇大車或小車。")
 
         trip_id = db.insert(conn, "trips", {
             "order_id": order_id,
@@ -696,7 +814,8 @@ def add_trip(order_id: int, data: dict[str, Any], actor: str = "內勤調度員"
             "version": 1,
             "leg_type": leg_type,
             "truck_type": str(data.get("truck_type") or "26T 大車").strip(),
-            "fleet_type": str(data.get("fleet_type") or row.get("fleet_type") or "大車").strip(),
+            "fleet_type": fleet_type,
+            "executing_fleet": executing_fleet,
             "trip_date": trip_date,
             "origin": str(data.get("origin") or (row["destination"] if leg_type == "return" else row["origin"])).strip(),
             "destination": str(data.get("destination") or (row["origin"] if leg_type == "return" else row["destination"])).strip(),
@@ -766,9 +885,11 @@ def update_trip(trip_id: int, data: dict[str, Any], actor: str = "內勤調度�
             )
 
         updates: dict[str, Any] = {}
-        for field in ("truck_type", "fleet_type", "trip_date", "origin", "destination", "load_note"):
+        for field in ("truck_type", "fleet_type", "executing_fleet", "trip_date", "origin", "destination", "load_note"):
             if data.get(field) is not None:
                 value = _clean_date(data[field]) if field == "trip_date" else str(data[field]).strip()
+                if field == "executing_fleet" and value not in (*FLEETS, ""):
+                    raise db.AppError("執行車隊請選擇大車或小車。")
                 if value != trip[field]:
                     updates[field] = value
         details_changed = bool(updates)
@@ -802,6 +923,8 @@ def update_trip(trip_id: int, data: dict[str, Any], actor: str = "內勤調度�
         newly_dispatched = old_status == "pending" and status_changed
         if driver_changed or newly_dispatched:
             _assert_not_locked_standby(conn, order_id, driver, actor, trip_id)
+            if trip["handoff_status"] == "released":
+                updates["standby_driver"] = ""
 
         if details_changed:
             updates.update(_reack_fields(trip))
@@ -931,7 +1054,7 @@ def confirm_cancel_ack(
     expected_previous_driver: str | None = None,
     expected_standby_driver: str | None = None,
 ) -> dict[str, Any]:
-    """兩階段換車階段二：登錄原司機 A 已確認取消，原子解鎖並正式派給新司機 B。"""
+    """原司機取消確認必須能登錄；未核對或紅燈時，新司機保持待命。"""
     now_str = clock.now_iso()
     with db.transaction() as conn:
         trip, order = _load_trip_for_change(conn, trip_id, version, actor)
@@ -955,13 +1078,15 @@ def confirm_cancel_ack(
                     actor=actor,
                     action="optimistic_lock_conflict",
                 )
+        findings = _recompute_guardrails(conn, order_id, preserve_resolved=True)
+        can_dispatch = bool(order["verified"] and not guardrails.unresolved_reds(findings) and trip["trip_date"])
         db.update(conn, "trips", trip_id, {
             "previous_driver": old_driver,
-            "driver": new_driver,
-            "standby_driver": "",
+            "driver": new_driver if can_dispatch else "",
+            "standby_driver": "" if can_dispatch else new_driver,
             "handoff_status": "released",
-            "status": "dispatched",
-            "dispatched_at": now_str,
+            "status": "dispatched" if can_dispatch else "pending",
+            "dispatched_at": now_str if can_dispatch else None,
             "acked_at": None,
             "cancel_ack_at": now_str,
             "cancel_ack_by": actor,
@@ -973,13 +1098,16 @@ def confirm_cancel_ack(
             "updated_at": now_str,
             **_post_1630_fields(conn, now_str),
         })
-        _assert_dispatch_ready(conn, order_id, trip_id, actor)
+        if can_dispatch:
+            _assert_dispatch_ready(conn, order_id, trip_id, actor)
         _sync_order_status_from_trips(conn, order_id)
         db.audit(
             conn,
             "handoff_released",
             actor,
-            f"原司機「{old_driver}」已確認取消 ➔ 正式解鎖放行新司機「{new_driver}」（待新司機確認收單）"
+            f"原司機「{old_driver}」已確認取消 ➔ "
+            + (f"正式解鎖放行新司機「{new_driver}」（待新司機確認收單）" if can_dispatch else
+               f"新司機「{new_driver}」保持待命，訂單核對完成後才可另行派車")
             + (f"｜備註：{note.strip()}" if note.strip() else ""),
             order_id=order_id,
             trip_id=trip_id,
@@ -1093,13 +1221,14 @@ def create_push_reminder(
     actor: str = "內勤調度員",
 ) -> dict[str, Any]:
     now_str = clock.now_iso()
-    with db.transaction() as conn:
+    with db.reading() as conn:
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         if not row:
             raise db.NotFoundError(f"找不到訂單 #{order_id}")
         order = _hydrate_order(conn, row, include_audit=False)
-        message = line_format.build_reminder_message(order, custom_note)
-        status, detail = line_format.dispatch_one_way_push(message, dry_run=dry_run)
+    message = line_format.build_reminder_message(order, custom_note)
+    status, detail = line_format.dispatch_one_way_push(message, dry_run=dry_run)
+    with db.transaction() as conn:
         log_id = db.insert(conn, "push_logs", {
             "order_id": order_id,
             "order_no": order["order_no"],
@@ -1115,7 +1244,7 @@ def create_push_reminder(
             conn,
             "line_push_logged",
             actor,
-            f"單向 LINE 推播（{status}｜{'預覽' if dry_run else '實發'}）：{detail}",
+            f"LINE 提醒（{'預覽' if dry_run else '發送'}）：{detail}",
             order_id=order_id,
         )
         return db.one(conn, "SELECT * FROM push_logs WHERE id = ?", (log_id,)) or {}

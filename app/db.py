@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS orders (
     UNIQUE (business_date, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_orders_updated ON orders(updated_at);
 
 CREATE TABLE IF NOT EXISTS order_items (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS trips (
                             CHECK (leg_type IN ('outbound', 'return')),
     truck_type          TEXT NOT NULL DEFAULT '',
     fleet_type          TEXT NOT NULL DEFAULT '未指定',
+    executing_fleet     TEXT NOT NULL DEFAULT '',
     trip_date           TEXT,
     origin              TEXT NOT NULL DEFAULT '',
     destination         TEXT NOT NULL DEFAULT '',
@@ -228,6 +230,10 @@ def _migrate() -> None:
         if "notify_pending" not in columns:
             conn.execute("ALTER TABLE orders ADD COLUMN notify_pending INTEGER NOT NULL DEFAULT 0")
             conn.execute("UPDATE orders SET notify_pending = 1 WHERE status = 'changed_notify'")
+        trip_columns = {row["name"] for row in conn.execute("PRAGMA table_info(trips)")}
+        if "executing_fleet" not in trip_columns:
+            conn.execute("ALTER TABLE trips ADD COLUMN executing_fleet TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE trips SET executing_fleet = fleet_type WHERE fleet_type IN ('大車', '小車')")
 
 
 @contextmanager
